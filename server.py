@@ -11,6 +11,7 @@ import threading
 logging.basicConfig(level=logging.INFO)
 
 from core.transcriber import Transcriber
+from core.asr_backend import DEFAULT_MODEL, MODEL_ALIASES
 from core.video_utils import extract_audio
 from core.subtitle import generate_srt
 from core.queue_manager import QueueManager, JobStatus
@@ -105,13 +106,26 @@ class ProcessRequest(BaseModel):
     translate_model: Optional[str] = None
     preferred_provider: Optional[str] = None
 
-SUPPORTED_MODELS = [
-    "tiny",
-    "base",
-    "small",
-    "medium",
-    "large-v3"
-]
+SUPPORTED_MODELS = list(MODEL_ALIASES.keys())
+
+VIDEO_SUFFIXES = ("mp4", "mov", "mkv", "avi")
+
+
+def _parse_glossary(raw):
+    """Accept the glossary as a JSON object string on the query string."""
+    if not raw:
+        return None
+
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        logging.warning("Ignoring malformed glossary payload")
+        return None
+
+    if not isinstance(parsed, dict):
+        return None
+
+    return {str(k): str(v) for k, v in parsed.items()}
 
 
 @app.get("/health")
@@ -122,14 +136,21 @@ def health():
 @app.get("/models")
 def models():
 
-    return {"models": SUPPORTED_MODELS}
+    return {
+        "models": SUPPORTED_MODELS,
+        "default": DEFAULT_MODEL,
+        "backend": transcriber.backend_kind,
+        "loaded": transcriber.manager.get_loaded(),
+    }
 
 
 @app.post("/transcribe")
 def transcribe(
     file: UploadFile = File(...),
-    model: str = "base",
-    vad_filter: bool = True
+    model: str = DEFAULT_MODEL,
+    vad_filter: bool = True,
+    language: Optional[str] = None,
+    glossary: Optional[str] = None
 ):
     suffix = file.filename.split(".")[-1]
     input_path = make_temp_file(suffix="." + suffix)
@@ -139,13 +160,19 @@ def transcribe(
         with open(input_path, "wb") as f:
             f.write(file.file.read())
 
-        if suffix.lower() in ["mp4", "mov", "mkv", "avi"]:
+        if suffix.lower() in VIDEO_SUFFIXES:
             audio_path = make_temp_file(suffix=".wav")
             extract_audio(input_path, audio_path)
         else:
             audio_path = input_path
 
-        text, segments, language = transcriber.transcribe(audio_path, model, vad_filter)
+        text, segments, language = transcriber.transcribe(
+            audio_path,
+            model,
+            vad_filter,
+            language=language or None,
+            glossary=_parse_glossary(glossary),
+        )
         srt = generate_srt(segments)
 
         return {
@@ -162,22 +189,42 @@ def transcribe(
             os.remove(audio_path)
 
 
-def _process_job(job_id, input_path, audio_path, model, vad_filter):
+def _process_job(job_id, input_path, audio_path, model, vad_filter, language=None, glossary=None):
 
     try:
 
-        queue.update_status(job_id, JobStatus.PROCESSING, progress=10)
+        # Start at 0: the first model load takes seconds and reporting 10% before
+        # any audio is read just looks broken. `stage` carries what is happening.
+        queue.update_status(
+            job_id, JobStatus.PROCESSING, progress=0,
+            stage="Loading model and reading audio",
+        )
+
+        started = []
 
         def on_progress(p):
-            pct = 10 + int(p * 70)
-            queue.update_status(job_id, JobStatus.PROCESSING, progress=pct)
+            if not started:
+                started.append(True)
+                queue.update_status(job_id, JobStatus.PROCESSING,
+                                    stage="Transcribing")
+
+            queue.update_status(job_id, JobStatus.PROCESSING, progress=int(p * 95))
 
         def on_segment(seg):
             queue.add_segment(job_id, seg)
 
-        text, segments, language = transcriber.transcribe(audio_path, model, vad_filter, on_progress=on_progress, on_segment=on_segment)
+        text, segments, language = transcriber.transcribe(
+            audio_path,
+            model,
+            vad_filter,
+            on_progress=on_progress,
+            on_segment=on_segment,
+            language=language,
+            glossary=glossary,
+        )
 
-        queue.update_status(job_id, JobStatus.PROCESSING, progress=80)
+        queue.update_status(job_id, JobStatus.PROCESSING, progress=97,
+                            stage="Building subtitles")
 
         srt = generate_srt(segments)
 
@@ -188,11 +235,12 @@ def _process_job(job_id, input_path, audio_path, model, vad_filter):
             "language": language
         }
 
-        queue.update_status(job_id, JobStatus.COMPLETED, progress=100, result=result)
+        queue.update_status(job_id, JobStatus.COMPLETED, progress=100,
+                            result=result, stage="Done")
 
     except Exception as e:
 
-        queue.update_status(job_id, JobStatus.FAILED, error=str(e))
+        queue.update_status(job_id, JobStatus.FAILED, error=str(e), stage="Failed")
 
     finally:
 
@@ -206,12 +254,15 @@ def _process_job(job_id, input_path, audio_path, model, vad_filter):
 @app.post("/batch/upload")
 def batch_upload(
     files: List[UploadFile] = File(...),
-    model: str = "base",
+    model: str = DEFAULT_MODEL,
     vad_filter: bool = True,
+    language: Optional[str] = None,
+    glossary: Optional[str] = None,
     background_tasks: BackgroundTasks = None
 ):
     job_ids = []
     pending_cleanup = []
+    parsed_glossary = _parse_glossary(glossary)
 
     try:
         for file in files:
@@ -224,7 +275,7 @@ def batch_upload(
 
             pending_cleanup.append(input_path)
 
-            if suffix.lower() in ["mp4", "mov", "mkv", "avi"]:
+            if suffix.lower() in VIDEO_SUFFIXES:
                 audio_path = make_temp_file(suffix=".wav")
                 pending_cleanup.append(audio_path)
                 extract_audio(input_path, audio_path)
@@ -234,7 +285,8 @@ def batch_upload(
             job_id = queue.create_job(file.filename, model)
 
             background_tasks.add_task(
-                _process_job, job_id, input_path, audio_path, model, vad_filter
+                _process_job, job_id, input_path, audio_path, model, vad_filter,
+                language or None, parsed_glossary
             )
 
             # Successfully handed off to background task, don't cleanup these files
@@ -264,6 +316,7 @@ def batch_status(job_id: str):
         "filename": job["filename"],
         "status": job["status"],
         "progress": job["progress"],
+        "stage": job.get("stage", ""),
         "segments": job.get("segments", []),
         "created_at": job["created_at"]
     }

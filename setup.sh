@@ -76,12 +76,27 @@ pip install -r requirements.txt
 
 
 # -----------------------------
+# Report the ASR backend
+# -----------------------------
+echo ""
+echo "Checking ASR backend..."
+
+python -c "
+from core.asr_backend import resolve_backend
+kind = resolve_backend().kind
+if kind == 'mlx':
+    print('  MLX (Apple Silicon GPU) — roughly 8x faster than the CPU path')
+else:
+    print('  CTranslate2 (CPU). Set ASR_BACKEND=ct2 to pin this.')
+" || echo "  Could not determine backend"
+
+
+# -----------------------------
 # Create folders
 # -----------------------------
 echo ""
 echo "Creating project folders..."
 
-mkdir -p models
 mkdir -p uploads
 
 

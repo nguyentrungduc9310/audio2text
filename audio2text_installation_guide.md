@@ -69,18 +69,22 @@ source venv/bin/activate
 
 # 5. Install Python Dependencies
 
-Create file:
-
-`requirements.txt`
+The dependency list lives in `requirements.txt` at the repo root:
 
     fastapi
     uvicorn
-    openai-whisper
-    torch
-    pydub
+    faster-whisper
+    ctranslate2
     streamlit
+    ffmpeg-python
     requests
     python-multipart
+    ollama
+    openai
+    mlx-whisper; sys_platform == "darwin" and platform_machine == "arm64"
+
+`mlx-whisper` installs only on Apple Silicon, where it runs Whisper on the GPU.
+Every other platform falls back to CTranslate2 automatically.
 
 Install dependencies:
 

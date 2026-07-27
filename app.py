@@ -43,21 +43,53 @@ st.success("Server connected")
 
 st.sidebar.title("Settings")
 
-models = [
-    "tiny",
-    "base",
-    "small",
-    "medium",
-    "large-v3"
-]
+FALLBACK_MODELS = ["tiny", "base", "small", "medium", "large-v3", "large-v3-turbo"]
+
+# Source languages for transcription. "auto" lets Whisper guess from the first
+# 30 seconds, which misfires when a recording opens on silence or small talk.
+SOURCE_LANGUAGES = {
+    "ja": "Japanese (日本語)",
+    "en": "English",
+    "vi": "Vietnamese",
+    "zh": "Chinese",
+    "ko": "Korean",
+    "fr": "French",
+    "de": "German",
+    "es": "Spanish",
+    "th": "Thai",
+    "auto": "Auto-detect",
+}
+
+try:
+    models_r = requests.get(f"{API_URL}/models", timeout=5)
+    models_info = models_r.json() if models_r.status_code == 200 else {}
+except Exception:
+    models_info = {}
+
+models = models_info.get("models") or FALLBACK_MODELS
+default_model = models_info.get("default", "large-v3-turbo")
+asr_backend = models_info.get("backend", "?")
 
 model = st.sidebar.selectbox(
     "Whisper Model",
     models,
-    index=1
+    index=models.index(default_model) if default_model in models else 0
 )
 
-st.sidebar.info(f"Selected model: {model}")
+BACKEND_LABELS = {
+    "mlx": "MLX — Apple Silicon GPU",
+    "ct2": "CTranslate2 — CPU",
+}
+
+st.sidebar.caption(f"Backend: {BACKEND_LABELS.get(asr_backend, asr_backend)}")
+
+source_lang_choice = st.sidebar.selectbox(
+    "Spoken Language",
+    list(SOURCE_LANGUAGES.keys()),
+    format_func=lambda x: SOURCE_LANGUAGES[x],
+    index=0,
+    help="Setting this explicitly is both faster and more accurate than auto-detect",
+)
 
 vad_filter = st.sidebar.checkbox(
     "VAD Filter",
@@ -206,7 +238,10 @@ with st.sidebar.expander("Glossary (optional)"):
     glossary_text = st.text_area(
         "Term mappings (one per line: source=target)",
         height=100,
-        help="e.g. sprint=sprint\ndeployment=triển khai",
+        help=(
+            "e.g. sprint=sprint\ndeployment=triển khai\n\n"
+            "Source terms are also fed to Whisper so it spells proper nouns correctly."
+        ),
         key="glossary_input",
     )
 
@@ -217,6 +252,19 @@ if glossary_text.strip():
         if "=" in line:
             k, v = line.split("=", 1)
             glossary[k.strip()] = v.strip()
+
+
+def transcribe_params():
+    """Query params shared by the single-file and batch upload calls."""
+    params = {"model": model, "vad_filter": vad_filter}
+
+    if source_lang_choice != "auto":
+        params["language"] = source_lang_choice
+
+    if glossary:
+        params["glossary"] = json.dumps(glossary, ensure_ascii=False)
+
+    return params
 
 
 # ----------------------------
@@ -466,10 +514,7 @@ with tab_single:
             # Upload via batch endpoint (single file)
             upload_r = requests.post(
                 f"{API_URL}/batch/upload",
-                params={
-                    "model": model,
-                    "vad_filter": vad_filter
-                },
+                params=transcribe_params(),
                 files=[("files", (file.name, file))],
                 timeout=60
             )
@@ -506,9 +551,10 @@ with tab_single:
                     job = status_r.json()
                     status = job["status"]
                     pct = job["progress"]
+                    stage = job.get("stage") or status
 
                     progress.progress(pct)
-                    status_text.text(f"Status: {status} — {pct}% ({mins}m {secs}s)")
+                    status_text.text(f"{stage} — {pct}% ({mins}m {secs}s)")
 
                     # Display new segments as they arrive
                     new_segments = job.get("segments", [])
@@ -621,10 +667,7 @@ with tab_batch:
 
                 r = requests.post(
                     f"{API_URL}/batch/upload",
-                    params={
-                        "model": model,
-                        "vad_filter": vad_filter
-                    },
+                    params=transcribe_params(),
                     files=upload_files,
                     timeout=60
                 )

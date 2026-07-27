@@ -1,7 +1,13 @@
 import logging
 
+from core.asr_backend import (
+    DEFAULT_MODEL,
+    TranscribeOptions,
+    build_initial_prompt,
+    join_transcript,
+)
+from core.glossary_repair import repair_segments
 from core.model_manager import ModelManager
-from core.chunker import AudioChunker
 
 logger = logging.getLogger(__name__)
 
@@ -12,127 +18,99 @@ class Transcriber:
 
         self.manager = ModelManager()
 
-        self.chunker = AudioChunker()
+    @property
+    def backend_kind(self):
+        return self.manager.backend_kind
 
-    def transcribe(self, audio_file, model_name, vad_filter=True, on_progress=None, on_segment=None):
+    def transcribe(
+        self,
+        audio_file,
+        model_name=DEFAULT_MODEL,
+        vad_filter=True,
+        on_progress=None,
+        on_segment=None,
+        language=None,
+        glossary=None,
+        initial_prompt=None,
+        beam_size=5,
+        condition_on_previous_text=False,
+        batch_size=0,
+        repair_glossary=True,
+    ):
+        """Transcribe a whole file.
 
-        logger.info("Loading model '%s'...", model_name)
-        model = self.manager.load(model_name)
-        logger.info("Model '%s' ready", model_name)
+        Both backends stream long audio internally, so there is no pre-chunking
+        here: splitting the file duplicated ~30s of speech at every seam and
+        emitted timestamps that ran backwards.
+        """
 
-        if self.chunker.needs_chunking(audio_file):
-            logger.info("File requires chunking, switching to chunked transcription")
-            return self._transcribe_chunked(audio_file, model_name, vad_filter, on_progress=on_progress, on_segment=on_segment)
-
-        logger.info("Transcribing '%s' (single pass)...", audio_file)
-
-        segments, info = model.transcribe(
-            audio_file,
-            beam_size=5,
-            vad_filter=vad_filter
+        options = TranscribeOptions(
+            language=language,
+            vad_filter=vad_filter,
+            beam_size=beam_size,
+            initial_prompt=initial_prompt,
+            hotwords=build_initial_prompt(glossary),
+            condition_on_previous_text=condition_on_previous_text,
+            batch_size=batch_size,
         )
 
-        duration = info.duration if info.duration and info.duration > 0 else None
+        backend = self.manager.backend
 
-        text = ""
+        logger.info(
+            "Transcribing '%s' — backend=%s model=%s language=%s",
+            audio_file,
+            backend.kind,
+            model_name,
+            language or "auto",
+        )
 
-        segs = []
+        # MLX reports progress through the backend hook; CT2 streams segments and
+        # we derive progress from their timestamps instead.
+        backend_progress = on_progress if backend.kind == "mlx" else None
 
-        for seg in segments:
+        stream, _info = backend.transcribe(
+            audio_file, model_name, options, on_progress=backend_progress
+        )
 
-            text += seg.text + " "
+        segments = []
+        last_end = 0.0
 
-            seg_dict = {
-                "start": seg.start,
-                "end": seg.end,
-                "text": seg.text
-            }
+        for seg in stream:
+            text = seg["text"].strip()
 
-            segs.append(seg_dict)
+            if not text:
+                continue
+
+            # Guard the SRT timeline: a segment must never start before the
+            # previous one ended.
+            start = max(float(seg["start"]), last_end)
+            end = max(float(seg["end"]), start)
+            last_end = end
+
+            entry = {"start": start, "end": end, "text": text}
+            segments.append(entry)
 
             if on_segment:
-                on_segment(seg_dict)
+                on_segment(entry)
 
-            if on_progress and duration:
-                progress = min(seg.end / duration, 1.0)
-                on_progress(progress)
+            if on_progress and backend_progress is None and options.duration:
+                on_progress(min(end / options.duration, 1.0))
 
-        language = info.language
+        language = options.detected_language
 
-        logger.info("Transcription complete — language=%s, segments=%d", language, len(segs))
+        if repair_glossary and glossary:
+            repairs = repair_segments(segments, list(glossary.keys()))
 
-        return text.strip(), segs, language
+            if repairs:
+                logger.info("Glossary repair corrected %d term(s)", repairs)
 
-    def _transcribe_chunked(self, audio_file, model_name, vad_filter=True, on_progress=None, on_segment=None):
+        text = join_transcript((s["text"] for s in segments), language)
 
-        model = self.manager.load(model_name)
+        logger.info(
+            "Transcription complete — language=%s, segments=%d, chars=%d",
+            language,
+            len(segments),
+            len(text),
+        )
 
-        chunks = []
-
-        try:
-
-            logger.info("Splitting audio into chunks...")
-            chunks, offsets = self.chunker.split(audio_file)
-            logger.info("Split into %d chunk(s)", len(chunks))
-
-            num_chunks = len(chunks)
-
-            all_segments = []
-
-            language = None
-
-            for i, chunk_path in enumerate(chunks, 1):
-
-                logger.info("Transcribing chunk %d/%d...", i, num_chunks)
-
-                segments, info = model.transcribe(
-                    chunk_path,
-                    beam_size=5,
-                    vad_filter=vad_filter
-                )
-
-                chunk_duration = info.duration if info.duration and info.duration > 0 else None
-
-                segs = []
-
-                offset = offsets[i - 1]
-
-                for seg in segments:
-
-                    segs.append({
-                        "start": seg.start,
-                        "end": seg.end,
-                        "text": seg.text
-                    })
-
-                    if on_segment:
-                        on_segment({
-                            "start": seg.start + offset,
-                            "end": seg.end + offset,
-                            "text": seg.text
-                        })
-
-                    if on_progress and chunk_duration:
-                        chunk_progress = min(seg.end / chunk_duration, 1.0)
-                        overall = ((i - 1) + chunk_progress) / num_chunks
-                        on_progress(min(overall, 1.0))
-
-                all_segments.append(segs)
-
-                if on_progress:
-                    on_progress(i / num_chunks)
-
-                if language is None:
-                    language = info.language
-
-                logger.info("Chunk %d/%d done — %d segments", i, num_chunks, len(segs))
-
-        finally:
-
-            self.chunker.cleanup(chunks, audio_file)
-
-        merged = self.chunker.merge_segments(all_segments, offsets)
-
-        text = " ".join(seg["text"] for seg in merged).strip()
-
-        return text, merged, language
+        return text, segments, language

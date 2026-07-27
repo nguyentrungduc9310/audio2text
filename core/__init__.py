@@ -2,7 +2,20 @@ from core.transcriber import Transcriber
 from core.model_manager import ModelManager
 from core.subtitle import generate_srt, format_time
 from core.video_utils import extract_audio
-from core.chunker import AudioChunker
+from core.asr_backend import (
+    DEFAULT_MODEL,
+    MODEL_ALIASES,
+    ASRBackend,
+    CT2Backend,
+    MLXBackend,
+    TranscribeOptions,
+    build_initial_prompt,
+    join_transcript,
+    mlx_available,
+    resolve_backend,
+    resolve_model_id,
+)
+from core.glossary_repair import repair_segments, repair_terms
 from core.queue_manager import QueueManager
 from core.llm_provider import LLMProvider, LLMResponse
 from core.ollama_provider import OllamaProvider

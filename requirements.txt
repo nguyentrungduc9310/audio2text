@@ -3,9 +3,12 @@ uvicorn
 faster-whisper
 ctranslate2
 streamlit
-pydub
 ffmpeg-python
 requests
 python-multipart
 ollama
 openai
+
+# Apple Silicon only: runs Whisper on the GPU via MLX, ~8x faster than the
+# CPU-bound CTranslate2 path. Everything else falls back to CTranslate2.
+mlx-whisper; sys_platform == "darwin" and platform_machine == "arm64"

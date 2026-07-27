@@ -33,6 +33,7 @@ class QueueManager:
             "model": model,
             "status": JobStatus.PENDING,
             "progress": 0,
+            "stage": "Queued",
             "segments": [],
             "result": None,
             "error": None,
@@ -45,7 +46,8 @@ class QueueManager:
 
         return job_id
 
-    def update_status(self, job_id, status, progress=None, result=None, error=None):
+    def update_status(self, job_id, status, progress=None, result=None, error=None,
+                      stage=None):
 
         with self._lock:
 
@@ -56,6 +58,9 @@ class QueueManager:
 
             if progress is not None:
                 self._jobs[job_id]["progress"] = progress
+
+            if stage is not None:
+                self._jobs[job_id]["stage"] = stage
 
             if result is not None:
                 self._jobs[job_id]["result"] = result
