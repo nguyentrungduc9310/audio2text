@@ -1,0 +1,255 @@
+"""Desktop launcher: runs the API and UI as child processes inside a native window.
+
+Started by the Audio2Text.app bundle. Picks free ports so it never collides with
+a `./start.sh` session or the Docker container, waits for both servers to answer,
+then hands the UI to a WebKit window. Closing the window kills the children.
+"""
+
+import atexit
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PROJECT_DIR = os.path.dirname(HERE)
+PYTHON = os.path.join(PROJECT_DIR, "venv", "bin", "python")
+
+STARTUP_TIMEOUT = 120
+
+# Launched from Finder there is no terminal to print to, so the servers log here.
+LOG_DIR = os.path.join(os.path.expanduser("~"), "Library", "Logs", "Audio2Text")
+
+_children = []
+
+
+def _log_file(name):
+    os.makedirs(LOG_DIR, exist_ok=True)
+    return open(os.path.join(LOG_DIR, f"{name}.log"), "w")
+
+
+def _tail(name, lines=15):
+    path = os.path.join(LOG_DIR, f"{name}.log")
+
+    try:
+        with open(path) as handle:
+            return "".join(handle.readlines()[-lines:]).strip()
+    except OSError:
+        return ""
+
+
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _spawn(args, env, name):
+    log = _log_file(name)
+
+    # A new session means one killpg takes down the server and anything it forked.
+    process = subprocess.Popen(
+        args,
+        cwd=PROJECT_DIR,
+        env=env,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    _children.append(process)
+    return process
+
+
+def shutdown():
+    for process in _children:
+        if process.poll() is not None:
+            continue
+
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+        except (OSError, ProcessLookupError):
+            continue
+
+    deadline = time.time() + 5
+
+    for process in _children:
+        remaining = max(deadline - time.time(), 0)
+
+        try:
+            process.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+            except (OSError, ProcessLookupError):
+                pass
+
+    _children.clear()
+
+
+def _wait_for(url, process, timeout=STARTUP_TIMEOUT):
+    deadline = time.time() + timeout
+
+    while time.time() < deadline:
+        if process.poll() is not None:
+            return False
+
+        try:
+            with urllib.request.urlopen(url, timeout=2) as response:
+                if response.status < 500:
+                    return True
+        except (urllib.error.URLError, OSError):
+            pass
+
+        time.sleep(0.4)
+
+    return False
+
+
+def _fail(message, detail=""):
+    """Report a startup failure through a dialog rather than a silent exit."""
+    if detail:
+        message = f"{message}\n\n{detail}"
+
+    message = message.replace("\\", "\\\\").replace('"', '\\"')
+
+    subprocess.run([
+        "osascript", "-e",
+        f'display alert "Audio2Text could not start" message "{message}" as critical',
+    ], check=False)
+
+    shutdown()
+    sys.exit(1)
+
+
+def _ensure_native_arch():
+    """Re-exec natively if LaunchServices started us under Rosetta.
+
+    The bundle executable is a shell script, so LaunchServices cannot read a
+    Mach-O header to pick an architecture and may fall back to x86_64. The system
+    Python is universal and starts happily, but the venv's compiled wheels are
+    arm64-only, so the first `import pydantic_core` dies on a dlopen mismatch.
+    Info.plist asks for arm64; this is the backstop if that is ignored.
+    """
+    if sys.platform != "darwin" or os.environ.get("AUDIO2TEXT_NATIVE_ARCH"):
+        return
+
+    try:
+        translated = subprocess.run(
+            ["sysctl", "-n", "sysctl.proc_translated"],
+            capture_output=True, text=True, timeout=2,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return
+
+    if translated != "1":
+        return
+
+    env = dict(os.environ, AUDIO2TEXT_NATIVE_ARCH="1")
+    script = os.path.abspath(__file__)
+
+    try:
+        os.execve(
+            "/usr/bin/arch",
+            ["arch", "-arm64", sys.executable, script],
+            env,
+        )
+    except OSError:
+        _fail("Audio2Text was launched under Rosetta and could not switch to "
+              "native arm64.")
+
+
+def main():
+    _ensure_native_arch()
+
+    if not os.path.exists(PYTHON):
+        _fail(f"No virtualenv at {PYTHON}. Run ./setup.sh in {PROJECT_DIR}.")
+
+    api_port = _free_port()
+    ui_port = _free_port()
+
+    atexit.register(shutdown)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+
+    env = dict(os.environ)
+    env["API_URL"] = f"http://127.0.0.1:{api_port}"
+    env["PYTHONUNBUFFERED"] = "1"
+
+    api = _spawn(
+        [PYTHON, "-m", "uvicorn", "server:app",
+         "--host", "127.0.0.1", "--port", str(api_port)],
+        env,
+        "api",
+    )
+
+    if not _wait_for(f"http://127.0.0.1:{api_port}/health", api):
+        _fail("The transcription API did not start.", _tail("api"))
+
+    ui = _spawn(
+        [PYTHON, "-m", "streamlit", "run", "app.py",
+         "--server.port", str(ui_port),
+         "--server.address", "127.0.0.1",
+         "--server.headless", "true",
+         "--server.maxUploadSize", "5120",
+         "--browser.gatherUsageStats", "false"],
+        env,
+        "ui",
+    )
+
+    if not _wait_for(f"http://127.0.0.1:{ui_port}", ui):
+        _fail("The user interface did not start.", _tail("ui"))
+
+    import webview
+
+    webview.create_window(
+        "Audio2Text",
+        f"http://127.0.0.1:{ui_port}",
+        width=1440,
+        height=960,
+        min_size=(1024, 700),
+    )
+
+    _adopt_bundle_identity()
+
+    # Blocks until the window closes; atexit then stops the servers.
+    webview.start()
+
+
+def _adopt_bundle_identity():
+    """Make the Dock show our icon and name instead of Python's.
+
+    The bundle executable hands off to venv/bin/python, which lives outside the
+    bundle, so AppKit resolves the main bundle to the Python framework. Setting
+    both by hand is cheaper than shipping a launcher binary.
+    """
+    icon = os.path.join(HERE, "Audio2Text.icns")
+
+    try:
+        from AppKit import NSApplication, NSImage
+        from Foundation import NSBundle
+    except ImportError:
+        return
+
+    try:
+        bundle = NSBundle.mainBundle()
+        info = bundle.localizedInfoDictionary() or bundle.infoDictionary()
+
+        if info is not None:
+            info["CFBundleName"] = "Audio2Text"
+
+        if os.path.exists(icon):
+            image = NSImage.alloc().initWithContentsOfFile_(icon)
+
+            if image is not None:
+                NSApplication.sharedApplication().setApplicationIconImage_(image)
+    except Exception:
+        # Cosmetic only — never block startup over it.
+        pass
+
+
+if __name__ == "__main__":
+    main()
