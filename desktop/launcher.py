@@ -7,6 +7,7 @@ then hands the UI to a WebKit window. Closing the window kills the children.
 
 import atexit
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -18,6 +19,12 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROJECT_DIR = os.path.dirname(HERE)
 PYTHON = os.path.join(PROJECT_DIR, "venv", "bin", "python")
+
+# LaunchServices hands GUI apps a minimal PATH — /usr/bin:/bin:/usr/sbin:/sbin —
+# with no Homebrew on it. Whisper shells out to `ffmpeg` by bare name to decode
+# audio, so without these every transcription dies on FileNotFoundError while a
+# terminal launch works fine.
+EXTRA_PATH = ("/opt/homebrew/bin", "/usr/local/bin")
 
 STARTUP_TIMEOUT = 120
 
@@ -40,6 +47,19 @@ def _tail(name, lines=15):
             return "".join(handle.readlines()[-lines:]).strip()
     except OSError:
         return ""
+
+
+def _with_tool_path(env):
+    """Put Homebrew back on PATH so child processes can find ffmpeg."""
+    parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+
+    for extra in EXTRA_PATH:
+        if os.path.isdir(extra) and extra not in parts:
+            parts.append(extra)
+
+    env["PATH"] = os.pathsep.join(parts)
+
+    return env
 
 
 def _free_port():
@@ -175,9 +195,13 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
 
-    env = dict(os.environ)
+    env = _with_tool_path(dict(os.environ))
     env["API_URL"] = f"http://127.0.0.1:{api_port}"
     env["PYTHONUNBUFFERED"] = "1"
+
+    if shutil.which("ffmpeg", path=env["PATH"]) is None:
+        _fail("ffmpeg is not installed, or is somewhere Audio2Text cannot see.",
+              "Install it with:  brew install ffmpeg")
 
     api = _spawn(
         [PYTHON, "-m", "uvicorn", "server:app",

@@ -572,7 +572,7 @@ with tab_single:
                     if status == "failed":
                         progress.empty()
                         status_text.empty()
-                        error_msg = job.get("error", "Unknown error")
+                        error_msg = job.get("error") or "Unknown error"
                         st.error(f"Transcription failed: {error_msg}")
                         st.stop()
 
@@ -776,7 +776,7 @@ with tab_batch:
 
             elif status == "failed":
 
-                st.error(f"Error: {job.get('error', 'Unknown error')}")
+                st.error(f"Error: {job.get('error') or 'Unknown error'}")
 
         if not all_done:
 

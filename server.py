@@ -240,7 +240,18 @@ def _process_job(job_id, input_path, audio_path, model, vad_filter, language=Non
 
     except Exception as e:
 
-        queue.update_status(job_id, JobStatus.FAILED, error=str(e), stage="Failed")
+        # Without this the traceback vanished and the UI could only say
+        # "Unknown error" — the cause never reached a log or the screen.
+        logging.exception("Job %s failed", job_id)
+
+        detail = str(e).strip()
+
+        queue.update_status(
+            job_id,
+            JobStatus.FAILED,
+            error=f"{type(e).__name__}: {detail}" if detail else type(e).__name__,
+            stage="Failed",
+        )
 
     finally:
 
@@ -317,6 +328,9 @@ def batch_status(job_id: str):
         "status": job["status"],
         "progress": job["progress"],
         "stage": job.get("stage", ""),
+        # The UI polls this endpoint, so a failure has to be reportable here —
+        # omitting it left it showing "Unknown error" for every failed job.
+        "error": job.get("error"),
         "segments": job.get("segments", []),
         "created_at": job["created_at"]
     }
