@@ -107,6 +107,43 @@ chmod +x start.sh
 
 
 # -----------------------------
+# Build the meeting recorder (macOS only)
+# -----------------------------
+echo ""
+echo "Building the meeting recorder..."
+
+if [[ "$OSTYPE" != "darwin"* ]]; then
+    echo "  Skipped — meeting capture uses CoreAudio and only runs on macOS."
+elif ! command -v swiftc &> /dev/null; then
+    echo "  swiftc not found. Install the Xcode command line tools:"
+    echo "    xcode-select --install"
+    echo "  Everything else works; only in-app meeting recording is unavailable."
+else
+    mkdir -p desktop/recorder/build
+    if swiftc -O desktop/recorder/a2t-record.swift -o desktop/recorder/build/a2t-record 2>/dev/null; then
+        echo "  Built desktop/recorder/build/a2t-record"
+        echo "  macOS will ask for audio recording permission the first time it runs."
+    else
+        echo "  Build failed. Meeting recording will be unavailable; the rest still works."
+    fi
+fi
+
+
+# -----------------------------
+# Check the Claude CLI (optional)
+# -----------------------------
+echo ""
+echo "Checking the Claude CLI (optional, best summaries at no extra cost)..."
+
+if command -v claude &> /dev/null; then
+    echo "  Found $(command -v claude) — summaries will run on your Claude plan."
+else
+    echo "  Not found. Install it to summarise with Claude instead of a local model:"
+    echo "    https://claude.com/claude-code"
+fi
+
+
+# -----------------------------
 # Check Ollama (optional)
 # -----------------------------
 echo ""

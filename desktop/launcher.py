@@ -23,8 +23,13 @@ PYTHON = os.path.join(PROJECT_DIR, "venv", "bin", "python")
 # LaunchServices hands GUI apps a minimal PATH — /usr/bin:/bin:/usr/sbin:/sbin —
 # with no Homebrew on it. Whisper shells out to `ffmpeg` by bare name to decode
 # audio, so without these every transcription dies on FileNotFoundError while a
-# terminal launch works fine.
-EXTRA_PATH = ("/opt/homebrew/bin", "/usr/local/bin")
+# terminal launch works fine. ~/.local/bin carries the Claude CLI, which is what
+# summarises meetings.
+EXTRA_PATH = (
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    os.path.join(os.path.expanduser("~"), ".local", "bin"),
+)
 
 STARTUP_TIMEOUT = 120
 
