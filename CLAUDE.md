@@ -47,6 +47,11 @@ ollama pull qwen3.5:9b    # 16GB+ RAM, better quality
 - `transcriber.py` — `Transcriber` class, whole-file transcription
 - `model_manager.py` — singleton owning the active backend
 - `glossary_repair.py` — snaps near-miss transcriptions back to glossary spellings
+- `glossary_store.py` — the glossary, saved to `~/.audio2text/glossary.json`
+  (`A2T_GLOSSARY_PATH`). It used to live in a text box that emptied on restart,
+  so it was never filled in — and automatic capture, which never opens the
+  sidebar, could not have used it at all. Proper nouns are what Whisper gets
+  wrong most, and in a company the same handful recurs every day.
 - `video_utils.py` — `extract_audio()` via ffmpeg
 - `subtitle.py` — `generate_srt()` for SRT subtitle format
 - `queue_manager.py` — `QueueManager` for batch job tracking
@@ -199,6 +204,23 @@ it to `~/Applications`. The bundle is a wrapper, not a distribution: it holds an
 icon, an `Info.plist` and a launcher that runs `desktop/launcher.py` out of
 `./venv`, so it stays a few hundred KB and always runs the current checkout.
 Moving the project directory means rebuilding. Requires `pywebview`.
+
+The app lives in the **menu bar**, not the Dock (`LSUIElement`). Closing the
+window hides it and leaves capture running; quitting is a menu item. Tying the
+servers to the window meant automatic recording only ran while someone kept a
+window open, which is the one thing it exists to remove. If the menu bar fails to
+appear, `desktop/launcher.py` puts the icon back in the Dock and restores the old
+close-to-quit behaviour rather than stranding a windowless app.
+
+Two things about `desktop/menubar.py` that cost time:
+
+- `webview.start(func, args)` runs the callback on a **worker thread**, and
+  `NSStatusBar` is main-thread only. Built anywhere else it silently produces no
+  icon — no error, just nothing. The install is dispatched through
+  `NSOperationQueue.mainQueue()`.
+- PyObjC turns every method on an `NSObject` subclass into a selector, so a
+  two-argument helper named `addItem` fails to build the class at all. Helpers
+  that are not selectors need `@objc.python_method`.
 
 `desktop/launcher.py` picks free ports (so it never collides with `./start.sh` or
 the container), starts the API and Streamlit as children, waits for both, and
