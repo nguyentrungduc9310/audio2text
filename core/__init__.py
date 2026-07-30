@@ -30,6 +30,7 @@ from core.meeting_recorder import (
     shift_segments,
 )
 from core.meeting_pipeline import process_meeting
+from core import glossary_store
 from core.summarizer import Summarizer
 from core.translator import Translator
 from core.text_splitter import estimate_tokens, chars_for_tokens, split_text

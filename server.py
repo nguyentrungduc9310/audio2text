@@ -24,6 +24,7 @@ from core.translator import Translator as LLMTranslator
 from core.temp_manager import cleanup_temp_dir, make_temp_file, cleanup_stale_files
 from core.meeting_recorder import CallDetector, MeetingRecorder
 from core.meeting_pipeline import process_meeting
+from core import glossary_store
 
 app = FastAPI()
 
@@ -878,7 +879,9 @@ def _finish_recording(trigger):
                 recorder=recorder,
                 model=_meeting_options.model,
                 language=_meeting_options.language,
-                glossary=_meeting_options.glossary,
+                # Auto-capture never opens the sidebar, so fall back to the
+                # glossary saved on disk rather than running without one.
+                glossary=_meeting_options.glossary or glossary_store.load() or None,
                 target_lang=_meeting_options.target_lang,
                 meeting_context=_meeting_options.meeting_context,
                 on_status=lambda message: _set_state(status=message),
@@ -1030,3 +1033,26 @@ def meeting_read(directory: str, what: str = "summary"):
         return {"error": f"{filename} not found"}
     with open(path, encoding="utf-8") as handle:
         return {"name": os.path.basename(target), "what": what, "content": handle.read()}
+
+
+# --- persistent glossary ----------------------------------------------------
+
+
+class GlossaryRequest(BaseModel):
+    text: Optional[str] = None
+    glossary: Optional[Dict[str, str]] = None
+
+
+@app.get("/glossary")
+def glossary_get():
+    terms = glossary_store.load()
+    return {"glossary": terms, "text": glossary_store.format_glossary(terms), "count": len(terms)}
+
+
+@app.post("/glossary")
+def glossary_save(req: GlossaryRequest):
+    terms = req.glossary
+    if terms is None:
+        terms = glossary_store.parse_glossary(req.text or "")
+    saved = glossary_store.save(terms)
+    return {"status": "saved" if saved else "failed", "count": len(terms)}

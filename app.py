@@ -260,25 +260,53 @@ target_lang = st.sidebar.selectbox(
     disabled=not llm_available,
 )
 
-# Glossary (optional)
-with st.sidebar.expander("Glossary (optional)"):
+# Glossary — saved on the server, so it survives a restart and automatic
+# capture can use it without anyone opening this sidebar.
+if "glossary_loaded" not in st.session_state:
+    try:
+        saved = requests.get(f"{API_URL}/glossary", timeout=5).json()
+        st.session_state["glossary_input"] = saved.get("text", "")
+    except Exception:
+        st.session_state.setdefault("glossary_input", "")
+    st.session_state["glossary_loaded"] = True
+
+with st.sidebar.expander("Glossary (saved)"):
     glossary_text = st.text_area(
         "Term mappings (one per line: source=target)",
-        height=100,
+        height=120,
         help=(
-            "e.g. sprint=sprint\ndeployment=triển khai\n\n"
-            "Source terms are also fed to Whisper so it spells proper nouns correctly."
+            "e.g. 田中さん=Tanaka-san\ndeployment=triển khai\n\n"
+            "Source terms are also fed to Whisper so it spells proper nouns "
+            "correctly. Saved on this machine and applied to every meeting, "
+            "including ones recorded automatically."
         ),
         key="glossary_input",
     )
+
+    if st.button("Lưu glossary", use_container_width=True):
+        try:
+            result = requests.post(
+                f"{API_URL}/glossary", json={"text": glossary_text}, timeout=5
+            ).json()
+            if result.get("status") == "saved":
+                st.success(f"Đã lưu {result.get('count', 0)} thuật ngữ")
+            else:
+                st.error("Không ghi được file glossary")
+        except Exception as e:
+            st.error(str(e))
 
 glossary = None
 if glossary_text.strip():
     glossary = {}
     for line in glossary_text.strip().split("\n"):
-        if "=" in line:
-            k, v = line.split("=", 1)
-            glossary[k.strip()] = v.strip()
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        # A bare term still helps: it reaches Whisper as a hotword even when
+        # nothing is being renamed.
+        k, sep, v = line.partition("=")
+        if k.strip():
+            glossary[k.strip()] = (v.strip() or k.strip()) if sep else k.strip()
 
 
 def transcribe_params():

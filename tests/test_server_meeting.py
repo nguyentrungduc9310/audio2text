@@ -1,4 +1,5 @@
 import os
+import time
 
 import pytest
 
@@ -146,6 +147,57 @@ class TestMeetingRead:
         directory.mkdir()
 
         assert "not found" in server.meeting_read(str(directory))["error"]
+
+
+class TestGlossaryEndpoints:
+
+    @pytest.fixture(autouse=True)
+    def store_in_tmp(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("A2T_GLOSSARY_PATH", str(tmp_path / "glossary.json"))
+
+    def test_saving_text_and_reading_it_back(self):
+        server.glossary_save(server.GlossaryRequest(text="田中さん=Tanaka-san"))
+
+        assert server.glossary_get()["glossary"] == {"田中さん": "Tanaka-san"}
+
+    def test_the_text_form_is_returned_for_the_editor(self):
+        server.glossary_save(server.GlossaryRequest(glossary={"a": "b"}))
+
+        assert server.glossary_get()["text"] == "a=b"
+
+    def test_an_empty_store_reads_as_empty(self):
+        assert server.glossary_get() == {"glossary": {}, "text": "", "count": 0}
+
+    def test_a_dict_payload_is_accepted_directly(self):
+        result = server.glossary_save(server.GlossaryRequest(glossary={"x": "y", "z": "z"}))
+
+        assert result["count"] == 2
+
+    def test_the_saved_glossary_reaches_an_automatic_recording(self, monkeypatch):
+        # Auto-capture never opens the sidebar. Before this, every automatic
+        # recording ran with no glossary at all.
+        server.glossary_save(server.GlossaryRequest(text="田中さん=Tanaka-san"))
+        server._meeting_options = server.MeetingStartRequest()
+
+        captured = {}
+
+        def fake_pipeline(**kwargs):
+            captured.update(kwargs)
+            return {"directory": kwargs["directory"]}
+
+        monkeypatch.setattr(server, "process_meeting", fake_pipeline)
+        monkeypatch.setattr(server.recorder, "stop", lambda: {
+            "directory": "/tmp/x", "them_path": None, "me_path": None, "duration": 1.0,
+        })
+        server._meeting_state["recording"] = True
+
+        server._finish_recording("test")
+        for _ in range(50):
+            if captured:
+                break
+            time.sleep(0.05)
+
+        assert captured.get("glossary") == {"田中さん": "Tanaka-san"}
 
 
 class TestAutoToggle:
