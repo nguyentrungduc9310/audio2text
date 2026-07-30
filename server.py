@@ -6,6 +6,7 @@ import os
 import json
 import logging
 import queue as queue_mod
+import time
 import threading
 
 logging.basicConfig(level=logging.INFO)
@@ -17,9 +18,12 @@ from core.subtitle import generate_srt
 from core.queue_manager import QueueManager, JobStatus
 from core.ollama_provider import OllamaProvider
 from core.api_provider import APIProvider
+from core.claude_cli_provider import ClaudeCLIProvider
 from core.summarizer import Summarizer
 from core.translator import Translator as LLMTranslator
 from core.temp_manager import cleanup_temp_dir, make_temp_file, cleanup_stale_files
+from core.meeting_recorder import CallDetector, MeetingRecorder
+from core.meeting_pipeline import process_meeting
 
 app = FastAPI()
 
@@ -50,14 +54,20 @@ queue = QueueManager()
 # LLM providers
 ollama_provider = OllamaProvider()
 api_provider = APIProvider()
+claude_provider = ClaudeCLIProvider()
 
 
 def _get_active_provider(preferred: str = None):
+    if preferred == "claude" and claude_provider.is_available():
+        return claude_provider
     if preferred == "ollama" and ollama_provider.is_available():
         return ollama_provider
     if preferred == "api" and api_provider.is_available():
         return api_provider
-    # Fallback: try both
+    # Fallback order is quality first at no extra cost: the Claude CLI runs on
+    # the subscription that is already paid for, so it outranks a local model.
+    if claude_provider.is_available():
+        return claude_provider
     if ollama_provider.is_available():
         return ollama_provider
     if api_provider.is_available():
@@ -68,7 +78,7 @@ def _get_active_provider(preferred: str = None):
 # --- Pydantic models ---
 
 class ConfigureRequest(BaseModel):
-    provider: str = "ollama"  # "ollama" or "api"
+    provider: str = "ollama"  # "ollama", "api" or "claude"
     api_key: Optional[str] = None
     base_url: Optional[str] = None
     model: Optional[str] = None
@@ -388,6 +398,8 @@ def llm_status():
 
     ollama_models = ollama_provider.list_models() if ollama_available else []
 
+    claude_available = claude_provider.is_available()
+
     return {
         "ollama": {
             "available": ollama_available,
@@ -399,7 +411,13 @@ def llm_status():
             "model": api_provider.model,
             "base_url": api_provider.base_url,
         },
-        "any_available": ollama_available or api_available,
+        "claude": {
+            "available": claude_available,
+            "models": claude_provider.list_models(),
+            "default_model": claude_provider.default_model,
+            "binary": claude_provider.binary(),
+        },
+        "any_available": ollama_available or api_available or claude_available,
     }
 
 
@@ -427,6 +445,16 @@ def llm_configure(req: ConfigureRequest):
             "provider": "ollama",
             "available": ollama_provider.is_available(),
             "default_model": ollama_provider.default_model,
+        }
+
+    elif req.provider == "claude":
+        if req.model:
+            claude_provider.default_model = req.model
+        return {
+            "status": "configured",
+            "provider": "claude",
+            "available": claude_provider.is_available(),
+            "default_model": claude_provider.default_model,
         }
 
     return {"error": f"Unknown provider: {req.provider}"}
@@ -782,3 +810,223 @@ def translate_stream(req: TranslateRequest):
     thread.start()
 
     return StreamingResponse(_stream_from_queue(q), media_type="application/x-ndjson")
+
+
+# --- meeting capture --------------------------------------------------------
+#
+# Recording a Teams call by hand costs six steps; this section removes four of
+# them. A watcher thread notices the call starting, records both sides, and
+# hands the result to the transcribe-and-summarise pipeline.
+
+recorder = MeetingRecorder()
+
+_meeting_lock = threading.Lock()
+_meeting_state = {
+    "recording": False,
+    "auto": os.environ.get("A2T_AUTO_RECORD", "1") != "0",
+    "directory": None,
+    "started_at": None,
+    "status": "idle",
+    "last": None,
+}
+
+
+class MeetingStartRequest(BaseModel):
+    model: str = DEFAULT_MODEL
+    language: Optional[str] = None
+    glossary: Optional[Dict[str, str]] = None
+    preferred_provider: Optional[str] = None
+    target_lang: Optional[str] = "vi"
+    meeting_context: str = "general"
+
+
+_meeting_options = MeetingStartRequest()
+
+
+def _set_state(**changes):
+    with _meeting_lock:
+        _meeting_state.update(changes)
+
+
+def _begin_recording(trigger):
+    """Start a recording. Returns the info dict, or raises."""
+    info = recorder.start()
+    _set_state(
+        recording=True,
+        directory=info["directory"],
+        started_at=time.time(),
+        status=f"đang ghi ({trigger})",
+    )
+    logging.info("Meeting recording started by %s: %s", trigger, info["directory"])
+    return info
+
+
+def _finish_recording(trigger):
+    """Stop the recording and run the pipeline. Safe to call from any thread."""
+    result = recorder.stop()
+    _set_state(recording=False, status="đang xử lý")
+    logging.info("Meeting recording stopped by %s after %.1fs", trigger, result["duration"])
+
+    def _run():
+        try:
+            report = process_meeting(
+                directory=result["directory"],
+                them_path=result["them_path"],
+                me_path=result["me_path"],
+                transcriber=transcriber,
+                provider=_get_active_provider(_meeting_options.preferred_provider),
+                recorder=recorder,
+                model=_meeting_options.model,
+                language=_meeting_options.language,
+                glossary=_meeting_options.glossary,
+                target_lang=_meeting_options.target_lang,
+                meeting_context=_meeting_options.meeting_context,
+                on_status=lambda message: _set_state(status=message),
+            )
+            _set_state(status="idle", last=report, directory=None)
+        except Exception as e:
+            logging.exception("Meeting pipeline failed")
+            _set_state(status="idle", directory=None, last={
+                "directory": result["directory"], "error": str(e),
+            })
+
+    threading.Thread(target=_run, daemon=True).start()
+    return result
+
+
+def _auto_watch(interval=5.0):
+    """Poll for a call and drive the recorder without anyone pressing a button."""
+    detector = CallDetector(
+        start_after=float(os.environ.get("A2T_CALL_START_AFTER", "20")),
+        stop_after=float(os.environ.get("A2T_CALL_STOP_AFTER", "45")),
+    )
+    while True:
+        time.sleep(interval)
+        if not _meeting_state["auto"]:
+            continue
+        try:
+            state = recorder.probe()
+            if not state.get("available"):
+                continue
+
+            decision = detector.update(bool(state.get("in_call")), time.monotonic())
+
+            # A manual recording must not be stopped by the detector, and a
+            # manual stop must not be undone by it either.
+            if decision == "start" and not _meeting_state["recording"]:
+                _begin_recording("tự động")
+            elif decision == "stop" and _meeting_state["recording"]:
+                _finish_recording("tự động")
+        except Exception:
+            logging.exception("Auto-record watcher error")
+
+
+@app.on_event("startup")
+def start_meeting_watcher():
+    if not recorder.is_available():
+        logging.info("Meeting capture unavailable: %s", recorder.unavailable_reason())
+        return
+    threading.Thread(target=_auto_watch, daemon=True).start()
+    logging.info("Started meeting auto-record watcher")
+
+
+@app.get("/meeting/status")
+def meeting_status():
+    with _meeting_lock:
+        state = dict(_meeting_state)
+    state["available"] = recorder.is_available()
+    state["unavailable_reason"] = recorder.unavailable_reason()
+    if state["recording"] and state["started_at"]:
+        state["elapsed"] = time.time() - state["started_at"]
+    call = recorder.probe()
+    state["in_call"] = bool(call.get("in_call"))
+    return state
+
+
+@app.post("/meeting/start")
+def meeting_start(req: MeetingStartRequest):
+    global _meeting_options
+    if _meeting_state["recording"]:
+        return {"error": "a recording is already running"}
+    try:
+        _meeting_options = req
+        return {"status": "recording", **_begin_recording("thủ công")}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@app.post("/meeting/stop")
+def meeting_stop():
+    if not _meeting_state["recording"]:
+        return {"error": "no recording is running"}
+    try:
+        result = _finish_recording("thủ công")
+        return {"status": "processing", "directory": result["directory"],
+                "duration": result["duration"]}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@app.post("/meeting/auto")
+def meeting_auto(enabled: bool = True):
+    _set_state(auto=enabled)
+    return {"auto": enabled}
+
+
+@app.post("/meeting/options")
+def meeting_options(req: MeetingStartRequest):
+    """Store the settings an auto-started recording should use.
+
+    Auto-capture has no dialog to read choices from, so without this it would
+    always run on defaults while the sidebar said something else.
+    """
+    global _meeting_options
+    if not _meeting_state["recording"]:
+        _meeting_options = req
+    return {"status": "stored", "target_lang": req.target_lang, "model": req.model}
+
+
+@app.get("/meeting/list")
+def meeting_list(limit: int = 20):
+    """Recent meeting folders, newest first."""
+    base = recorder.base_dir
+    if not os.path.isdir(base):
+        return {"meetings": []}
+
+    entries = []
+    for name in sorted(os.listdir(base), reverse=True)[:limit]:
+        directory = os.path.join(base, name)
+        if not os.path.isdir(directory):
+            continue
+        summary_path = os.path.join(directory, "summary.md")
+        transcript_path = os.path.join(directory, "transcript.txt")
+        entries.append({
+            "name": name,
+            "directory": directory,
+            "has_summary": os.path.exists(summary_path),
+            "has_transcript": os.path.exists(transcript_path),
+            "has_original": os.path.exists(os.path.join(directory, "summary.original.md")),
+            "modified": os.path.getmtime(directory),
+        })
+    return {"meetings": entries}
+
+
+@app.get("/meeting/read")
+def meeting_read(directory: str, what: str = "summary"):
+    """Read one artefact back out of a meeting folder."""
+    base = os.path.realpath(recorder.base_dir)
+    target = os.path.realpath(directory)
+    # Keep this endpoint from being turned into a file reader for the whole disk.
+    if not (target == base or target.startswith(base + os.sep)):
+        return {"error": "directory is outside the meetings folder"}
+
+    filename = {"summary": "summary.md", "transcript": "transcript.txt",
+                "srt": "transcript.srt", "original": "summary.original.md"}.get(what)
+    if filename is None:
+        return {"error": f"unknown artefact: {what}"}
+
+    path = os.path.join(target, filename)
+    if not os.path.exists(path):
+        return {"error": f"{filename} not found"}
+    with open(path, encoding="utf-8") as handle:
+        return {"name": os.path.basename(target), "what": what, "content": handle.read()}
