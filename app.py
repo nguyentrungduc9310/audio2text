@@ -146,15 +146,42 @@ if not llm_available:
 
 st.sidebar.subheader("LLM Provider")
 
+claude_available = bool(llm_status and llm_status.get("claude", {}).get("available"))
+
+# The Claude CLI runs on the subscription the user already pays for, so when it
+# is present it is both the best and the cheapest option — offer it first.
+PROVIDER_LABELS = {
+    "claude": "Claude (gói đã mua)",
+    "ollama": "Ollama (Local)",
+    "api": "API (Cloud)",
+}
+provider_options = (["claude"] if claude_available else []) + ["ollama", "api"]
+
 provider_choice = st.sidebar.selectbox(
     "Provider",
-    ["ollama", "api"],
-    format_func=lambda x: "Ollama (Local)" if x == "ollama" else "API (Cloud)",
+    provider_options,
+    format_func=lambda x: PROVIDER_LABELS.get(x, x),
 )
 
 ollama_models = []
 
-if provider_choice == "ollama":
+if provider_choice == "claude":
+    claude_info = llm_status.get("claude", {})
+    claude_model = st.sidebar.selectbox(
+        "Model", claude_info.get("models", ["sonnet"]),
+        index=0,
+    )
+    st.sidebar.caption("Không tốn phí API — dùng gói Claude đã đăng nhập.")
+    try:
+        requests.post(
+            f"{API_URL}/llm/configure",
+            json={"provider": "claude", "model": claude_model},
+            timeout=5,
+        )
+    except Exception:
+        pass
+
+elif provider_choice == "ollama":
     if llm_status and llm_status.get("ollama", {}).get("available"):
         ollama_models = llm_status["ollama"].get("models", [])
 
@@ -233,25 +260,53 @@ target_lang = st.sidebar.selectbox(
     disabled=not llm_available,
 )
 
-# Glossary (optional)
-with st.sidebar.expander("Glossary (optional)"):
+# Glossary — saved on the server, so it survives a restart and automatic
+# capture can use it without anyone opening this sidebar.
+if "glossary_loaded" not in st.session_state:
+    try:
+        saved = requests.get(f"{API_URL}/glossary", timeout=5).json()
+        st.session_state["glossary_input"] = saved.get("text", "")
+    except Exception:
+        st.session_state.setdefault("glossary_input", "")
+    st.session_state["glossary_loaded"] = True
+
+with st.sidebar.expander("Glossary (saved)"):
     glossary_text = st.text_area(
         "Term mappings (one per line: source=target)",
-        height=100,
+        height=120,
         help=(
-            "e.g. sprint=sprint\ndeployment=triển khai\n\n"
-            "Source terms are also fed to Whisper so it spells proper nouns correctly."
+            "e.g. 田中さん=Tanaka-san\ndeployment=triển khai\n\n"
+            "Source terms are also fed to Whisper so it spells proper nouns "
+            "correctly. Saved on this machine and applied to every meeting, "
+            "including ones recorded automatically."
         ),
         key="glossary_input",
     )
+
+    if st.button("Lưu glossary", use_container_width=True):
+        try:
+            result = requests.post(
+                f"{API_URL}/glossary", json={"text": glossary_text}, timeout=5
+            ).json()
+            if result.get("status") == "saved":
+                st.success(f"Đã lưu {result.get('count', 0)} thuật ngữ")
+            else:
+                st.error("Không ghi được file glossary")
+        except Exception as e:
+            st.error(str(e))
 
 glossary = None
 if glossary_text.strip():
     glossary = {}
     for line in glossary_text.strip().split("\n"):
-        if "=" in line:
-            k, v = line.split("=", 1)
-            glossary[k.strip()] = v.strip()
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        # A bare term still helps: it reaches Whisper as a hotword even when
+        # nothing is being renamed.
+        k, sep, v = line.partition("=")
+        if k.strip():
+            glossary[k.strip()] = (v.strip() or k.strip()) if sep else k.strip()
 
 
 def transcribe_params():
@@ -469,7 +524,8 @@ def show_post_processing(text, segments, language, key_prefix="single"):
 # Mode selection
 # ----------------------------
 
-tab_single, tab_batch, tab_summarize, tab_translate = st.tabs([
+tab_meeting, tab_single, tab_batch, tab_summarize, tab_translate = st.tabs([
+    "🔴 Cuộc họp",
     "🎤 Transcribe",
     "📁 Batch",
     "📝 Summarize",
@@ -485,6 +541,151 @@ SUPPORTED_TYPES = [
     "mkv",
     "avi"
 ]
+
+
+# ----------------------------
+# Meeting Mode
+# ----------------------------
+
+def _meeting_get(path, **params):
+    try:
+        r = requests.get(f"{API_URL}{path}", params=params, timeout=15)
+        return r.json() if r.status_code == 200 else {}
+    except Exception:
+        return {}
+
+
+def _meeting_post(path, payload=None, **params):
+    try:
+        r = requests.post(f"{API_URL}{path}", json=payload, params=params, timeout=30)
+        return r.json() if r.status_code == 200 else {}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+with tab_meeting:
+    status = _meeting_get("/meeting/status")
+
+    if not status.get("available"):
+        st.warning(
+            "Chưa ghi âm được cuộc họp: "
+            + (status.get("unavailable_reason") or "không kết nối được server")
+        )
+        st.caption("Chạy `./setup.sh` để biên dịch bộ ghi âm.")
+    else:
+        # Auto-capture starts without anyone touching the UI, so push the current
+        # sidebar settings to the server instead of letting it run on defaults.
+        _meeting_post("/meeting/options", {
+            "model": model,
+            "language": None if source_lang_choice == "auto" else source_lang_choice,
+            "glossary": glossary or None,
+            "preferred_provider": provider_choice,
+            "target_lang": target_lang,
+            "meeting_context": meeting_context,
+        })
+
+        @st.fragment(run_every=3)
+        def meeting_panel():
+            state = _meeting_get("/meeting/status")
+            recording = state.get("recording")
+
+            left, right = st.columns([2, 1])
+
+            with left:
+                if recording:
+                    elapsed = int(state.get("elapsed") or 0)
+                    st.markdown(
+                        f"### 🔴 Đang ghi — {elapsed // 60:02d}:{elapsed % 60:02d}"
+                    )
+                    st.caption(state.get("status") or "")
+                    if st.button("⏹ Dừng và tạo biên bản", type="primary",
+                                 use_container_width=True):
+                        _meeting_post("/meeting/stop")
+                        st.rerun()
+                elif state.get("status") not in (None, "idle"):
+                    st.markdown("### ⚙️ Đang xử lý")
+                    st.caption(state.get("status"))
+                    st.progress(0.5)
+                else:
+                    in_call = state.get("in_call")
+                    st.markdown("### ⚪️ Chưa ghi")
+                    st.caption(
+                        "Đang có cuộc gọi Teams — sẽ tự ghi sau ít giây."
+                        if in_call else
+                        "Sẽ tự bật khi bạn vào họp Teams."
+                    )
+                    if st.button("⏺ Ghi ngay", use_container_width=True):
+                        result = _meeting_post("/meeting/start", {
+                            "model": model,
+                            "language": None if source_lang_choice == "auto"
+                            else source_lang_choice,
+                            "glossary": glossary or None,
+                            "preferred_provider": provider_choice,
+                            "target_lang": target_lang,
+                            "meeting_context": meeting_context,
+                        })
+                        if result.get("error"):
+                            st.error(result["error"])
+                        st.rerun()
+
+            with right:
+                auto = st.toggle("Tự động ghi", value=bool(state.get("auto")))
+                if auto != bool(state.get("auto")):
+                    _meeting_post("/meeting/auto", None, enabled=auto)
+                st.caption("Nhận diện qua micro của Teams.")
+
+            last = state.get("last") or {}
+            if last.get("error"):
+                st.error(f"Lần gần nhất lỗi: {last['error']}")
+            elif last.get("summary_error"):
+                st.warning(
+                    f"Đã có biên bản nhưng chưa tóm tắt được: {last['summary_error']}"
+                )
+
+        meeting_panel()
+
+        st.markdown("---")
+        st.subheader("Các cuộc họp gần đây")
+
+        meetings = _meeting_get("/meeting/list", limit=15).get("meetings", [])
+        if not meetings:
+            st.caption("Chưa có cuộc họp nào được ghi.")
+
+        for meeting in meetings:
+            badge = "✅" if meeting["has_summary"] else "📄"
+            with st.expander(f"{badge} {meeting['name']}"):
+                if not meeting["has_transcript"]:
+                    st.caption("Chưa có biên bản.")
+                    continue
+
+                views = ["summary", "transcript"]
+                if meeting.get("has_original"):
+                    views.insert(1, "original")
+                what = st.radio(
+                    "Xem", views,
+                    format_func=lambda x: {
+                        "summary": "Tóm tắt", "original": "Tóm tắt (gốc)",
+                    }.get(x, "Biên bản"),
+                    horizontal=True, key=f"what_{meeting['name']}",
+                    label_visibility="collapsed",
+                )
+                content = _meeting_get(
+                    "/meeting/read", directory=meeting["directory"], what=what
+                )
+                if content.get("error"):
+                    st.caption(content["error"])
+                else:
+                    is_summary = what in ("summary", "original")
+                    st.markdown(content["content"] if is_summary
+                                else f"```\n{content['content']}\n```")
+                    st.download_button(
+                        "Tải về", content["content"],
+                        file_name=f"{meeting['name']}-{what}.md" if is_summary
+                        else f"{meeting['name']}-transcript.txt",
+                        key=f"dl_{meeting['name']}_{what}",
+                    )
+                st.code(f"cd {meeting['directory']} && claude", language="bash")
+                st.caption("Chạy lệnh trên để hỏi tiếp Claude về cuộc họp này.")
 
 
 # ----------------------------

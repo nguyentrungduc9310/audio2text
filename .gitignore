@@ -66,3 +66,5 @@ dist/
 # -----------------------------
 desktop/Audio2Text.icns
 desktop/*.iconset/
+# Compiled meeting recorder (rebuilt by setup.sh)
+desktop/recorder/build/

@@ -20,6 +20,17 @@ from core.queue_manager import QueueManager
 from core.llm_provider import LLMProvider, LLMResponse
 from core.ollama_provider import OllamaProvider
 from core.api_provider import APIProvider
+from core.claude_cli_provider import ClaudeCLIProvider
+from core.meeting_recorder import (
+    CallDetector,
+    MeetingRecorder,
+    alignment_offset,
+    format_labelled_transcript,
+    merge_speaker_segments,
+    shift_segments,
+)
+from core.meeting_pipeline import process_meeting
+from core import glossary_store
 from core.summarizer import Summarizer
 from core.translator import Translator
 from core.text_splitter import estimate_tokens, chars_for_tokens, split_text

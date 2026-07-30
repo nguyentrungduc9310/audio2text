@@ -58,3 +58,32 @@ class TestToolPath:
         # either one silently reintroduces the "ffmpeg not found" failure.
         assert "/opt/homebrew/bin" in launcher.EXTRA_PATH
         assert "/usr/local/bin" in launcher.EXTRA_PATH
+
+
+class TestWindowCloseBehaviour:
+    """Closing the window must not stop automatic capture.
+
+    Tying the servers to the window meant capture only ran while someone kept a
+    window open, which is the one thing the feature exists to remove.
+    """
+
+    def test_the_window_only_hides_once_the_menu_bar_is_up(self, launcher):
+        launcher._menu_bar["installed"] = True
+        try:
+            assert launcher.should_hide_on_close() is True
+        finally:
+            launcher._menu_bar["installed"] = False
+
+    def test_without_a_menu_bar_the_window_closes_for_real(self, launcher):
+        # A hidden window with no menu bar and no Dock icon would strand the
+        # app: no way to reach it, no way to quit it.
+        launcher._menu_bar["installed"] = False
+
+        assert launcher.should_hide_on_close() is False
+
+    def test_the_claude_cli_directory_is_on_the_child_path(self, launcher):
+        # Launched from Finder the PATH is /usr/bin:/bin:/usr/sbin:/sbin, and the
+        # summariser lives in ~/.local/bin.
+        env = launcher._with_tool_path({"PATH": "/usr/bin:/bin"})
+
+        assert os.path.expanduser("~/.local/bin") in env["PATH"]

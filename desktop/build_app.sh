@@ -68,6 +68,13 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>LSMinimumSystemVersion</key>        <string>13.0</string>
     <key>LSApplicationCategoryType</key>     <string>public.app-category.productivity</string>
     <key>NSHighResolutionCapable</key>       <true/>
+    <!-- Lives in the menu bar, not the Dock: automatic capture has to keep
+         running after the window is closed, which is the whole point of it. -->
+    <key>LSUIElement</key>                   <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Audio2Text ghi lại tiếng của bạn trong cuộc họp để tạo biên bản.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Audio2Text ghi lại tiếng của những người khác trong cuộc họp để tạo biên bản.</string>
 $ARCH_PLIST
 </dict>
 </plist>

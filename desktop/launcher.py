@@ -2,7 +2,11 @@
 
 Started by the Audio2Text.app bundle. Picks free ports so it never collides with
 a `./start.sh` session or the Docker container, waits for both servers to answer,
-then hands the UI to a WebKit window. Closing the window kills the children.
+then hands the UI to a WebKit window.
+
+The app lives in the menu bar rather than the Dock. Closing the window hides it
+and leaves capture running, because automatic recording is worthless if it stops
+the moment you tidy your screen. Quit from the menu bar to stop the servers.
 """
 
 import atexit
@@ -23,8 +27,13 @@ PYTHON = os.path.join(PROJECT_DIR, "venv", "bin", "python")
 # LaunchServices hands GUI apps a minimal PATH — /usr/bin:/bin:/usr/sbin:/sbin —
 # with no Homebrew on it. Whisper shells out to `ffmpeg` by bare name to decode
 # audio, so without these every transcription dies on FileNotFoundError while a
-# terminal launch works fine.
-EXTRA_PATH = ("/opt/homebrew/bin", "/usr/local/bin")
+# terminal launch works fine. ~/.local/bin carries the Claude CLI, which is what
+# summarises meetings.
+EXTRA_PATH = (
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    os.path.join(os.path.expanduser("~"), ".local", "bin"),
+)
 
 STARTUP_TIMEOUT = 120
 
@@ -32,6 +41,10 @@ STARTUP_TIMEOUT = 120
 LOG_DIR = os.path.join(os.path.expanduser("~"), "Library", "Logs", "Audio2Text")
 
 _children = []
+
+# Whether the menu bar came up. Closing the window is only safe to intercept
+# when there is something left to reopen it from.
+_menu_bar = {"installed": False, "controller": None}
 
 
 def _log_file(name):
@@ -60,6 +73,15 @@ def _with_tool_path(env):
     env["PATH"] = os.pathsep.join(parts)
 
     return env
+
+
+def should_hide_on_close():
+    """Whether closing the window should hide it and leave capture running.
+
+    Only true once the menu bar is up. Hiding without one would leave a running
+    app with no window, no Dock icon and no way to quit it.
+    """
+    return bool(_menu_bar["installed"])
 
 
 def _free_port():
@@ -229,7 +251,7 @@ def main():
 
     import webview
 
-    webview.create_window(
+    window = webview.create_window(
         "Audio2Text",
         f"http://127.0.0.1:{ui_port}",
         width=1440,
@@ -237,10 +259,84 @@ def main():
         min_size=(1024, 700),
     )
 
+    # Closing the window used to stop the servers, which meant automatic capture
+    # only ran while someone kept a window open — the one thing the feature is
+    # supposed to remove. Hide it instead and let the menu bar bring it back.
+    # Returning True cancels the close; see BrowserView.should_close.
+    #
+    # Only when there is a menu bar to reopen it from: without one, a hidden
+    # window would leave no way to reach the app or quit it, so fall back to the
+    # old behaviour of closing for real.
+    def _hide_instead_of_closing():
+        if not should_hide_on_close():
+            return False
+        window.hide()
+        return True
+
+    window.events.closing += _hide_instead_of_closing
+
     _adopt_bundle_identity()
 
-    # Blocks until the window closes; atexit then stops the servers.
-    webview.start()
+    webview.start(_start_menu_bar, (api_port, window), private_mode=False)
+
+
+def _start_menu_bar(api_port, window):
+    """Put the app in the menu bar once the GUI loop is running.
+
+    The menu bar is a convenience; transcription works without it. Any failure
+    here must therefore stay contained — an early version raised inside AppKit
+    and took the whole app down with it.
+    """
+    def quit_app():
+        shutdown()
+        os._exit(0)
+
+    def build():
+        try:
+            sys.path.insert(0, HERE)
+            import menubar
+
+            # Hold the controller: it owns the status item, and letting it be
+            # collected takes the icon with it.
+            _menu_bar["controller"] = menubar.install(
+                menubar.Api(f"http://127.0.0.1:{api_port}"),
+                window, _bundle_path(), quit_app,
+            )
+            _menu_bar["installed"] = _menu_bar["controller"] is not None
+        except Exception as exc:
+            print(f"menu bar unavailable: {exc}", file=sys.stderr)
+
+        if not _menu_bar["installed"]:
+            # No menu bar means no way to reach a background app, so put the
+            # icon back in the Dock and let closing the window quit as before.
+            try:
+                from AppKit import NSApplication, NSApplicationActivationPolicyRegular
+                NSApplication.sharedApplication().setActivationPolicy_(
+                    NSApplicationActivationPolicyRegular
+                )
+            except Exception:
+                pass
+
+    # webview.start() runs this callback on a worker thread, and NSStatusBar is
+    # main-thread only: building the item anywhere else silently produces no
+    # icon at all, which is exactly what happened the first time.
+    try:
+        from Foundation import NSOperationQueue
+        NSOperationQueue.mainQueue().addOperationWithBlock_(build)
+    except ImportError:
+        build()
+
+
+def _bundle_path():
+    """Path to Audio2Text.app, for the login item to open."""
+    for candidate in (
+        os.path.expanduser("~/Applications/Audio2Text.app"),
+        os.path.join(PROJECT_DIR, "dist", "Audio2Text.app"),
+        "/Applications/Audio2Text.app",
+    ):
+        if os.path.exists(candidate):
+            return candidate
+    return os.path.expanduser("~/Applications/Audio2Text.app")
 
 
 def _adopt_bundle_identity():
