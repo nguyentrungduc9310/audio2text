@@ -39,6 +39,9 @@ ollama pull qwen3.5:9b    # 16GB+ RAM, better quality
 
 **Frontend (`app.py`)** — Streamlit app with sidebar settings for whisper model, VAD filter, post-processing options (meeting context, summarize/translate toggles, target language, LLM provider selection, glossary).
 
+- `POST /meeting/start`, `/meeting/stop`, `/meeting/auto` — meeting capture
+- `GET /meeting/status`, `/meeting/list`, `/meeting/read` — capture state and results
+
 **`core/` module** — Utilities used by the server:
 - `asr_backend.py` — `ASRBackend` ABC + `CT2Backend`/`MLXBackend`, model alias table, script-aware transcript joining
 - `transcriber.py` — `Transcriber` class, whole-file transcription
@@ -50,8 +53,17 @@ ollama pull qwen3.5:9b    # 16GB+ RAM, better quality
 - `llm_provider.py` — `LLMProvider` ABC + `LLMResponse` dataclass
 - `ollama_provider.py` — `OllamaProvider` for local LLM via Ollama
 - `api_provider.py` — `APIProvider` for cloud APIs (OpenAI/Claude/Gemini compatible)
+- `claude_cli_provider.py` — `ClaudeCLIProvider`, an `LLMProvider` over `claude -p`
 - `summarizer.py` — `Summarizer` with chunked summarization for long text
 - `translator.py` — `Translator` with context-aware translation, glossary support, segment translation
+- `meeting_recorder.py` — `MeetingRecorder`, `CallDetector`, track alignment and echo removal
+- `meeting_pipeline.py` — `process_meeting()`: two tracks in, a readable folder out.
+  Summarises in the language spoken, then translates that summary to
+  `target_lang` (default `vi`), writing `summary.md` in the reader's language and
+  `summary.original.md` beside it. Summarising straight across the language
+  boundary loses detail, so the two steps stay separate. The folder is then
+  renamed from `2026-07-30-1400` to `2026-07-30-1400-<slug-of-title>`; the slug
+  drops diacritics because that name gets typed into a terminal.
 
 ## Key Details
 
@@ -102,6 +114,83 @@ Backend differences worth knowing:
 - CT2 supports `hotwords`, re-applied every 30s window. MLX has no equivalent, so
   glossary terms only reach the opening window; `core/glossary_repair.py` cleans
   up the rest afterwards on both backends.
+
+### Meeting capture
+
+`./setup.sh` compiles `desktop/recorder/a2t-record.swift` with `swiftc`. It wraps
+the CoreAudio process-tap API (macOS 14.2+), which records what comes out of the
+speakers without a virtual driver like BlackHole. Three subcommands: `probe` and
+`watch` report whether a call app is holding the microphone, `record` writes a
+WAV until SIGTERM. Every line it prints is JSON.
+
+`screencapture` cannot do this — the binary exposes only `captureMicrophone`.
+Cmd+Shift+5 records the microphone, never system audio, on any macOS version.
+
+A meeting is two simultaneous captures: the tap for the far side, `ffmpeg
+-f avfoundation` for the microphone. The tap never hears the user, so without the
+second track their own words are missing entirely. Two tracks also mean speaker
+labels (`[Tôi]` / `[Họ]`) without a diarisation model.
+
+Three problems that path creates, all handled in `core/meeting_recorder.py`:
+
+- **Speaker bleed.** Without headphones the speakers feed the far side back into
+  the microphone and every sentence lands on both tracks, half of it mislabelled.
+  `drop_echo_segments` matches overlapping segments by text similarity and keeps
+  the tap's copy. Measured on real audio: bleed scores 0.78-0.96, genuine
+  exchanges 0.26-0.33; the threshold is 0.55.
+- **Start skew.** ffmpeg takes ~3s to open the input device. Both captures stop
+  together, so the difference in file duration *is* the lag — `alignment_offset`
+  measures it per recording and `shift_segments` applies it. Resolve the mic
+  index before spawning anything; doing it between the spawns adds 2s of skew.
+- **Whisper's silence filler.** Trailing silence produces long runs of one
+  character; `drop_degenerate_segments` removes them.
+
+`CallDetector` starts recording after a call app holds the mic for 20s and stops
+after 45s without it — thresholds that stop notification chimes triggering a
+recording and a brief mute ending one. Tune with `A2T_CALL_START_AFTER` /
+`A2T_CALL_STOP_AFTER`, disable with `A2T_AUTO_RECORD=0`, relocate output with
+`A2T_MEETINGS_DIR` (default `~/Meetings`).
+
+`--scope auto` (the default) taps only the app that currently holds the
+microphone, and falls back to a global tap when nothing is on a call. Both
+failure modes here have been seen for real:
+
+- A **global** tap records everything. A browser playing a video in another
+  window drowned out a test meeting completely; the transcript came back as
+  somebody else's speech in the wrong language, and the summary faithfully
+  described a meeting that never happened.
+- A **process** tap snapshots the process list at start, so it would miss audio
+  from a process that spawned later — which is why global was the first choice.
+
+`auto` resolves this: recording starts *because* an app is holding the
+microphone, so its processes already exist by then. The app is identified by
+which bundle prefix owns a mic-holding process, then every process it owns is
+tapped — the helper capturing the mic and the one playing the far side are
+usually different. `A2T_CALL_BUNDLES` overrides the prefix list, and the
+45-second silence warning remains the backstop.
+
+After transcription and mixdown the raw WAVs are deleted: they run 777 MB per
+hour of meeting against 34 MB for the m4a, and hold nothing the folder does not
+already have. `A2T_KEEP_RAW_TRACKS=1` keeps them. They are never deleted when
+the mixdown failed or nothing was recognised, since a retry would need them.
+
+### Summarising with the Claude CLI
+
+`ClaudeCLIProvider` shells out to `claude -p`, which bills the Claude
+subscription rather than an API key. Three flags matter:
+
+- `--setting-sources project`, run from an empty temp directory, keeps user
+  settings unloaded so SessionStart hooks never fire. With hooks, a trivial
+  summary took 27s and dragged ~27k tokens of unrelated instructions into
+  context; without them, ~3s.
+- `--system-prompt` replaces Claude Code's agent prompt rather than appending,
+  dropping cached input from ~30k tokens to zero.
+- `--strict-mcp-config` keeps MCP servers out.
+
+**Never use `--bare`.** It suppresses hooks too, but forces authentication
+through `ANTHROPIC_API_KEY` and never reads the OAuth credentials — the API bill
+this provider exists to avoid. `build_env()` strips `ANTHROPIC_API_KEY` for the
+same reason.
 
 ### macOS app bundle
 
