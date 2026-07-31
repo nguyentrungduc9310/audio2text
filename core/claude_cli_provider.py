@@ -93,7 +93,10 @@ def build_command(
         "--disallowed-tools", DISALLOWED_TOOLS,
     ]
     if stream:
-        cmd.append("--verbose")
+        # Without --include-partial-messages the CLI emits no stream_event lines
+        # at all: just the finished assistant message and a result. Streaming
+        # then silently produced an empty answer.
+        cmd += ["--verbose", "--include-partial-messages"]
     if system_prompt:
         cmd += ["--system-prompt", system_prompt]
     return cmd
@@ -267,13 +270,15 @@ class ClaudeCLIProvider(LLMProvider):
 
         chunks = []
         tokens = None
+        final = None
         for line in process.stdout:
             piece = iter_stream_text(line)
             if piece:
                 chunks.append(piece)
                 on_token(piece)
                 continue
-            # The terminal result line carries the token count.
+            # The terminal result line carries the token count, and the whole
+            # answer — which is what saves us if the deltas never arrive.
             try:
                 event = json.loads(line.strip() or "{}")
             except json.JSONDecodeError:
@@ -283,6 +288,7 @@ class ClaudeCLIProvider(LLMProvider):
                     process.wait(timeout=10)
                     raise RuntimeError(event.get("result") or "claude reported an error")
                 tokens = (event.get("usage") or {}).get("output_tokens")
+                final = event.get("result") or final
 
         try:
             process.wait(timeout=self.timeout)
@@ -294,7 +300,13 @@ class ClaudeCLIProvider(LLMProvider):
             detail = (process.stderr.read() or "").strip()[:500]
             raise RuntimeError(f"claude exited {process.returncode}: {detail}")
 
-        return "".join(chunks), tokens
+        text = "".join(chunks)
+        if not text and final:
+            # No deltas arrived but the answer did. Hand it over whole rather
+            # than returning nothing, and let the caller see it.
+            on_token(final)
+            text = final
+        return text, tokens
 
     def list_models(self) -> List[str]:
         return ["sonnet", "opus", "haiku"]

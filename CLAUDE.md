@@ -47,6 +47,12 @@ ollama pull qwen3.5:9b    # 16GB+ RAM, better quality
 - `transcriber.py` — `Transcriber` class, whole-file transcription
 - `model_manager.py` — singleton owning the active backend
 - `glossary_repair.py` — snaps near-miss transcriptions back to glossary spellings
+- `context_store.py` — one free-text note about the company and its projects,
+  saved to `~/.audio2text/context.md` (`A2T_CONTEXT_PATH`). It reaches three
+  places: Whisper's prompt (trimmed to 400 chars at a line break, since Whisper
+  conditions on roughly its last 224 tokens and the glossary needs room too),
+  the summariser, and the translator. The Whisper end matters most — a summary
+  cannot recover a product name the recogniser never wrote down.
 - `glossary_store.py` — the glossary, saved to `~/.audio2text/glossary.json`
   (`A2T_GLOSSARY_PATH`). It used to live in a text box that emptied on restart,
   so it was never filled in — and automatic capture, which never opens the
@@ -191,6 +197,11 @@ subscription rather than an API key. Three flags matter:
 - `--system-prompt` replaces Claude Code's agent prompt rather than appending,
   dropping cached input from ~30k tokens to zero.
 - `--strict-mcp-config` keeps MCP servers out.
+
+Streaming needs `--include-partial-messages` as well as `--verbose`. Without it
+the CLI emits no `stream_event` lines at all — only the finished assistant
+message and a `result` — so the streaming path returned an empty answer while
+reporting success. The `result` line is now also kept as a fallback.
 
 **Never use `--bare`.** It suppresses hooks too, but forces authentication
 through `ANTHROPIC_API_KEY` and never reads the OAuth credentials — the API bill

@@ -32,7 +32,7 @@ TARGET_LANGUAGES = {
 }
 
 
-def _build_system_prompt(source_lang: str, target_lang: str, meeting_context: str, glossary: Optional[Dict[str, str]] = None) -> str:
+def _build_system_prompt(source_lang: str, target_lang: str, meeting_context: str, glossary: Optional[Dict[str, str]] = None, extra_context: Optional[str] = None) -> str:
     target_name = TARGET_LANGUAGES.get(target_lang, target_lang)
     context_desc = MEETING_CONTEXTS.get(meeting_context, MEETING_CONTEXTS["general"])
 
@@ -59,6 +59,11 @@ Rules:
         prompt += """
 - Use formal legal terminology in the target language
 - Keep legal Latin terms as-is"""
+
+    if extra_context:
+        # What the project actually is. Without it the translator renders
+        # in-house shorthand literally and the result reads like nonsense.
+        prompt += "\n\nBackground on the company and its projects:\n" + extra_context.strip()
 
     if glossary:
         prompt += "\n\nGlossary (use these translations):\n"
@@ -92,8 +97,9 @@ class Translator:
         glossary: Optional[Dict[str, str]] = None,
         model: Optional[str] = None,
         on_token=None,
+        extra_context: Optional[str] = None,
     ) -> LLMResponse:
-        system_prompt = _build_system_prompt(source_lang, target_lang, meeting_context, glossary)
+        system_prompt = _build_system_prompt(source_lang, target_lang, meeting_context, glossary, extra_context)
         budget = _compute_chunk_budget(self.provider, source_lang)
 
         if len(text) <= budget:

@@ -25,6 +25,7 @@ from core.meeting_recorder import (
     shift_segments,
     tracks_are_duplicates,
 )
+from core import context_store
 from core.subtitle import generate_srt
 from core.summarizer import Summarizer
 from core.translator import Translator
@@ -192,6 +193,7 @@ def transcribe_track(
     language: Optional[str],
     glossary: Optional[Dict[str, str]],
     on_progress=None,
+    initial_prompt: Optional[str] = None,
 ) -> tuple:
     """Transcribe one side. A missing or unreadable track yields nothing."""
     if not path or not os.path.exists(path):
@@ -203,6 +205,7 @@ def transcribe_track(
             language=language,
             glossary=glossary,
             on_progress=on_progress,
+            initial_prompt=initial_prompt,
         )
         return segments, detected
     except Exception as exc:
@@ -222,6 +225,7 @@ def process_meeting(
     glossary: Optional[Dict[str, str]] = None,
     target_lang: Optional[str] = "vi",
     meeting_context: str = "general",
+    context: Optional[str] = None,
     on_status: Optional[Callable[[str], None]] = None,
 ) -> dict:
     """Turn a finished recording into a readable folder.
@@ -253,11 +257,15 @@ def process_meeting(
     }
 
     status("đang nhận dạng tiếng nói")
+    # The context reaches Whisper as well, which is where mangled product names
+    # and people's names have to be stopped — a summary cannot recover a name
+    # the recogniser never wrote down.
+    hint = context_store.asr_hint(context)
     them_segments, them_lang = transcribe_track(
-        transcriber, them_path, model, language, glossary
+        transcriber, them_path, model, language, glossary, initial_prompt=hint
     )
     me_segments, me_lang = transcribe_track(
-        transcriber, me_path, model, language, glossary
+        transcriber, me_path, model, language, glossary, initial_prompt=hint
     )
 
     # A tail of silence makes Whisper emit long runs of a single character.
@@ -326,9 +334,11 @@ def process_meeting(
     status("đang tóm tắt")
     summary = None
     preamble = (
-        SUMMARY_INSTRUCTION_UNLABELLED if report["duplicate_tracks"]
-        else SUMMARY_INSTRUCTION
-    ) + roster_hint(glossary)
+        (SUMMARY_INSTRUCTION_UNLABELLED if report["duplicate_tracks"]
+         else SUMMARY_INSTRUCTION)
+        + context_store.summary_hint(context)
+        + roster_hint(glossary)
+    )
     try:
         summary = Summarizer(provider).summarize(
             preamble + transcript,
@@ -353,6 +363,7 @@ def process_meeting(
                     target_lang=target_lang,
                     meeting_context=meeting_context,
                     glossary=glossary,
+                    extra_context=context,
                 ).text
             except Exception as exc:
                 logger.warning("translation failed: %s", exc)

@@ -214,3 +214,87 @@ class TestAutoToggle:
 
         assert "available" in status
         assert "recording" in status
+
+
+class TestMeetingChat:
+    """Asking about a meeting must read only meetings."""
+
+    def test_a_meeting_is_read_back_for_questioning(self, meetings_dir):
+        directory = meetings_dir / "2026-07-31-0810"
+        directory.mkdir()
+        (directory / "transcript.txt").write_text("コンディショングラフの話", encoding="utf-8")
+        (directory / "summary.md").write_text("Bàn về biểu đồ thể trạng", encoding="utf-8")
+
+        documents = server._meeting_documents(str(directory))
+
+        assert "コンディショングラフ" in documents
+        assert "Bàn về biểu đồ thể trạng" in documents
+
+    def test_the_summary_comes_before_the_transcript(self, meetings_dir):
+        # The model reads the short version first and uses the long one to check.
+        directory = meetings_dir / "m"
+        directory.mkdir()
+        (directory / "transcript.txt").write_text("dài", encoding="utf-8")
+        (directory / "summary.md").write_text("ngắn", encoding="utf-8")
+
+        documents = server._meeting_documents(str(directory))
+
+        assert documents.index("ngắn") < documents.index("dài")
+
+    def test_a_folder_outside_the_meetings_directory_is_refused(self, meetings_dir):
+        assert server._meeting_documents("/etc") is None
+
+    def test_traversal_out_of_the_meetings_directory_is_refused(self, meetings_dir):
+        assert server._meeting_documents(str(meetings_dir / ".." / "..")) is None
+
+    def test_a_meeting_with_no_files_yields_nothing(self, meetings_dir):
+        directory = meetings_dir / "empty"
+        directory.mkdir()
+
+        assert server._meeting_documents(str(directory)) is None
+
+    def test_a_transcript_alone_is_enough_to_ask_about(self, meetings_dir):
+        directory = meetings_dir / "m"
+        directory.mkdir()
+        (directory / "transcript.txt").write_text("chỉ có biên bản", encoding="utf-8")
+
+        assert "chỉ có biên bản" in server._meeting_documents(str(directory))
+
+
+class TestContextEndpoints:
+
+    @pytest.fixture(autouse=True)
+    def store_in_tmp(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("A2T_CONTEXT_PATH", str(tmp_path / "context.md"))
+
+    def test_saving_and_reading_the_context(self):
+        server.context_save(server.ContextRequest(text="Dự án Condition Graph"))
+
+        assert server.context_get()["text"] == "Dự án Condition Graph"
+
+    def test_an_empty_store_reads_as_empty(self):
+        assert server.context_get() == {"text": "", "chars": 0}
+
+    def test_the_saved_context_reaches_an_automatic_recording(self, monkeypatch):
+        server.context_save(server.ContextRequest(text="Dự án Condition Graph"))
+        server._meeting_options = server.MeetingStartRequest()
+
+        captured = {}
+
+        def fake_pipeline(**kwargs):
+            captured.update(kwargs)
+            return {"directory": kwargs["directory"]}
+
+        monkeypatch.setattr(server, "process_meeting", fake_pipeline)
+        monkeypatch.setattr(server.recorder, "stop", lambda: {
+            "directory": "/tmp/x", "them_path": None, "me_path": None, "duration": 1.0,
+        })
+        server._meeting_state["recording"] = True
+
+        server._finish_recording("test")
+        for _ in range(50):
+            if captured:
+                break
+            time.sleep(0.05)
+
+        assert captured.get("context") == "Dự án Condition Graph"

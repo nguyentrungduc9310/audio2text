@@ -295,6 +295,42 @@ with st.sidebar.expander("Glossary (saved)"):
         except Exception as e:
             st.error(str(e))
 
+# Company context — what the projects are, what the shorthand means. Reaches
+# Whisper (so names are heard right in the first place), the summariser and the
+# translator.
+if "context_loaded" not in st.session_state:
+    try:
+        st.session_state["context_input"] = requests.get(
+            f"{API_URL}/context", timeout=5
+        ).json().get("text", "")
+    except Exception:
+        st.session_state.setdefault("context_input", "")
+    st.session_state["context_loaded"] = True
+
+with st.sidebar.expander("Bối cảnh công ty (saved)"):
+    context_text = st.text_area(
+        "Dự án, thuật ngữ, cách gọi nội bộ",
+        height=160,
+        help=(
+            "Mô tả công ty và các dự án đang chạy, tên sản phẩm, thuật ngữ hay "
+            "dùng. Phần đầu được đưa vào cả prompt của Whisper nên tên riêng "
+            "được nghe đúng ngay từ đầu; toàn bộ được dùng khi tóm tắt và dịch."
+        ),
+        key="context_input",
+    )
+
+    if st.button("Lưu bối cảnh", use_container_width=True):
+        try:
+            result = requests.post(
+                f"{API_URL}/context", json={"text": context_text}, timeout=5
+            ).json()
+            if result.get("status") == "saved":
+                st.success(f"Đã lưu {result.get('chars', 0)} ký tự")
+            else:
+                st.error("Không ghi được file bối cảnh")
+        except Exception as e:
+            st.error(str(e))
+
 glossary = None
 if glossary_text.strip():
     glossary = {}
@@ -524,8 +560,9 @@ def show_post_processing(text, segments, language, key_prefix="single"):
 # Mode selection
 # ----------------------------
 
-tab_meeting, tab_single, tab_batch, tab_summarize, tab_translate = st.tabs([
+tab_meeting, tab_ask, tab_single, tab_batch, tab_summarize, tab_translate = st.tabs([
     "🔴 Cuộc họp",
+    "💬 Hỏi đáp",
     "🎤 Transcribe",
     "📁 Batch",
     "📝 Summarize",
@@ -561,6 +598,47 @@ def _meeting_post(path, payload=None, **params):
         return r.json() if r.status_code == 200 else {}
     except Exception as e:
         return {"error": str(e)}
+
+def _render_meeting_list():
+    meetings = _meeting_get("/meeting/list", limit=15).get("meetings", [])
+    if not meetings:
+        st.caption("Chưa có cuộc họp nào được ghi.")
+
+    for meeting in meetings:
+        badge = "✅" if meeting["has_summary"] else "📄"
+        with st.expander(f"{badge} {meeting['name']}"):
+            if not meeting["has_transcript"]:
+                st.caption("Đang xử lý…")
+                continue
+
+            views = ["summary", "transcript"]
+            if meeting.get("has_original"):
+                views.insert(1, "original")
+            what = st.radio(
+                "Xem", views,
+                format_func=lambda x: {
+                    "summary": "Tóm tắt", "original": "Tóm tắt (gốc)",
+                }.get(x, "Biên bản"),
+                horizontal=True, key=f"what_{meeting['name']}",
+                label_visibility="collapsed",
+            )
+            content = _meeting_get(
+                "/meeting/read", directory=meeting["directory"], what=what
+            )
+            if content.get("error"):
+                st.caption(content["error"])
+            else:
+                is_summary = what in ("summary", "original")
+                st.markdown(content["content"] if is_summary
+                            else f"```\n{content['content']}\n```")
+                st.download_button(
+                    "Tải về", content["content"],
+                    file_name=f"{meeting['name']}-{what}.md" if is_summary
+                    else f"{meeting['name']}-transcript.txt",
+                    key=f"dl_{meeting['name']}_{what}",
+                )
+            st.code(f"cd {meeting['directory']} && claude", language="bash")
+            st.caption("Chạy lệnh trên để hỏi tiếp Claude về cuộc họp này.")
 
 
 with tab_meeting:
@@ -658,46 +736,77 @@ with tab_meeting:
         meeting_list_panel()
 
 
-def _render_meeting_list():
-    meetings = _meeting_get("/meeting/list", limit=15).get("meetings", [])
-    if not meetings:
-        st.caption("Chưa có cuộc họp nào được ghi.")
 
-    for meeting in meetings:
-        badge = "✅" if meeting["has_summary"] else "📄"
-        with st.expander(f"{badge} {meeting['name']}"):
-            if not meeting["has_transcript"]:
-                st.caption("Đang xử lý…")
-                continue
 
-            views = ["summary", "transcript"]
-            if meeting.get("has_original"):
-                views.insert(1, "original")
-            what = st.radio(
-                "Xem", views,
-                format_func=lambda x: {
-                    "summary": "Tóm tắt", "original": "Tóm tắt (gốc)",
-                }.get(x, "Biên bản"),
-                horizontal=True, key=f"what_{meeting['name']}",
-                label_visibility="collapsed",
-            )
-            content = _meeting_get(
-                "/meeting/read", directory=meeting["directory"], what=what
-            )
-            if content.get("error"):
-                st.caption(content["error"])
-            else:
-                is_summary = what in ("summary", "original")
-                st.markdown(content["content"] if is_summary
-                            else f"```\n{content['content']}\n```")
-                st.download_button(
-                    "Tải về", content["content"],
-                    file_name=f"{meeting['name']}-{what}.md" if is_summary
-                    else f"{meeting['name']}-transcript.txt",
-                    key=f"dl_{meeting['name']}_{what}",
+# ----------------------------
+# Ask about a meeting
+# ----------------------------
+
+with tab_ask:
+    st.subheader("Hỏi sâu về một cuộc họp")
+
+    _askable = [
+        m for m in _meeting_get("/meeting/list", limit=30).get("meetings", [])
+        if m["has_transcript"]
+    ]
+
+    if not _askable:
+        st.caption("Chưa có cuộc họp nào có biên bản để hỏi.")
+    else:
+        chosen = st.selectbox(
+            "Cuộc họp", _askable, format_func=lambda m: m["name"], key="ask_meeting",
+        )
+        directory = chosen["directory"]
+        history_key = f"chat_{directory}"
+        st.session_state.setdefault(history_key, [])
+
+        col_a, col_b = st.columns([4, 1])
+        with col_a:
+            st.caption(f"Đang hỏi về: {chosen['name']}")
+        with col_b:
+            if st.button("Xoá hội thoại", use_container_width=True):
+                st.session_state[history_key] = []
+                st.rerun()
+
+        for turn in st.session_state[history_key]:
+            with st.chat_message(turn["role"]):
+                st.markdown(turn["content"])
+
+        question = st.chat_input("Hỏi bất cứ điều gì về cuộc họp này…")
+        if question:
+            st.session_state[history_key].append({"role": "user", "content": question})
+            with st.chat_message("user"):
+                st.markdown(question)
+
+            with st.chat_message("assistant"):
+                placeholder = st.empty()
+                answer = ""
+                try:
+                    events = _stream_ndjson(f"{API_URL}/meeting/chat/stream", {
+                        "directory": directory,
+                        "question": question,
+                        # Enough to follow up on, without resending the whole
+                        # conversation alongside the whole transcript.
+                        "history": st.session_state[history_key][-7:-1],
+                        "preferred_provider": provider_choice,
+                    })
+                    for event in events:
+                        if event.get("type") == "token":
+                            answer += event.get("text", "")
+                            placeholder.markdown(answer + "▌")
+                        elif event.get("type") == "complete":
+                            answer = event.get("text") or answer
+                        elif event.get("type") == "error":
+                            st.error(event.get("message", "lỗi không rõ"))
+                except Exception as e:
+                    st.error(str(e))
+
+                placeholder.markdown(answer or "_(không có trả lời)_")
+
+            if answer:
+                st.session_state[history_key].append(
+                    {"role": "assistant", "content": answer}
                 )
-            st.code(f"cd {meeting['directory']} && claude", language="bash")
-            st.caption("Chạy lệnh trên để hỏi tiếp Claude về cuộc họp này.")
 
 
 # ----------------------------

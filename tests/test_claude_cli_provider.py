@@ -204,3 +204,28 @@ class TestProvider:
         assert provider.provider_name() == "claude-cli"
         assert provider.context_window() > 100000
         assert "sonnet" in provider.list_models()
+
+
+class TestStreamingCommand:
+    """Streaming silently returned an empty answer: without
+    --include-partial-messages the CLI emits no stream_event lines at all, only
+    the finished assistant message and a result."""
+
+    def test_partial_messages_are_requested_when_streaming(self):
+        cmd = build_command("/bin/claude", "sonnet", "s", stream=True)
+
+        assert "--include-partial-messages" in cmd
+
+    def test_they_are_not_requested_otherwise(self):
+        cmd = build_command("/bin/claude", "sonnet", "s", stream=False)
+
+        assert "--include-partial-messages" not in cmd
+
+    def test_the_result_line_carries_the_whole_answer_as_a_fallback(self):
+        # This is what is used when no deltas arrive.
+        line = json.dumps({"type": "result", "is_error": False,
+                           "result": "Ba quyết định chính", "usage": {"output_tokens": 12}})
+        event = json.loads(line)
+
+        assert event["result"] == "Ba quyết định chính"
+        assert iter_stream_text(line) is None

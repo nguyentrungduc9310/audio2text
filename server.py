@@ -25,6 +25,7 @@ from core.temp_manager import cleanup_temp_dir, make_temp_file, cleanup_stale_fi
 from core.meeting_recorder import CallDetector, MeetingRecorder
 from core.meeting_pipeline import process_meeting
 from core import glossary_store
+from core import context_store
 
 app = FastAPI()
 
@@ -884,6 +885,7 @@ def _finish_recording(trigger):
                 glossary=_meeting_options.glossary or glossary_store.load() or None,
                 target_lang=_meeting_options.target_lang,
                 meeting_context=_meeting_options.meeting_context,
+                context=context_store.load() or None,
                 on_status=lambda message: _set_state(status=message),
             )
             _set_state(status="idle", last=report, directory=None)
@@ -1056,3 +1058,101 @@ def glossary_save(req: GlossaryRequest):
         terms = glossary_store.parse_glossary(req.text or "")
     saved = glossary_store.save(terms)
     return {"status": "saved" if saved else "failed", "count": len(terms)}
+
+
+# --- company context --------------------------------------------------------
+
+
+class ContextRequest(BaseModel):
+    text: str = ""
+
+
+@app.get("/context")
+def context_get():
+    text = context_store.load()
+    return {"text": text, "chars": len(text)}
+
+
+@app.post("/context")
+def context_save(req: ContextRequest):
+    saved = context_store.save(req.text)
+    return {"status": "saved" if saved else "failed", "chars": len(req.text or "")}
+
+
+# --- asking about a meeting -------------------------------------------------
+
+
+class MeetingChatRequest(BaseModel):
+    directory: str
+    question: str
+    history: Optional[List[Dict[str, str]]] = None
+    preferred_provider: Optional[str] = None
+
+
+CHAT_SYSTEM = (
+    "Bạn trả lời câu hỏi về một biên bản họp đã được ghi lại. "
+    "Chỉ dựa vào biên bản; nếu biên bản không nói tới thì trả lời thẳng là "
+    "không có trong biên bản, đừng suy diễn. Trả lời bằng tiếng Việt, ngắn gọn."
+)
+
+
+def _meeting_documents(directory: str) -> Optional[str]:
+    """Read a meeting back for questioning, refusing anything outside the folder."""
+    base = os.path.realpath(recorder.base_dir)
+    target = os.path.realpath(directory)
+    if not (target == base or target.startswith(base + os.sep)):
+        return None
+
+    parts = []
+    for filename, label in (("summary.md", "TÓM TẮT"), ("transcript.txt", "BIÊN BẢN")):
+        path = os.path.join(target, filename)
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as handle:
+                parts.append(f"=== {label} ===\n{handle.read().strip()}")
+    return "\n\n".join(parts) if parts else None
+
+
+@app.post("/meeting/chat/stream")
+def meeting_chat_stream(req: MeetingChatRequest):
+    q = queue_mod.Queue()
+
+    def _run():
+        try:
+            documents = _meeting_documents(req.directory)
+            if documents is None:
+                q.put({"type": "error", "message": "không đọc được cuộc họp này"})
+                return
+
+            provider = _get_active_provider(req.preferred_provider)
+            if provider is None:
+                q.put({"type": "error", "message": "Chưa có LLM nào khả dụng."})
+                return
+
+            # The whole meeting goes in every time. A long one is tens of
+            # thousands of characters against a 180k window, so trimming it
+            # would cost answers and save nothing.
+            conversation = ""
+            for turn in (req.history or [])[-6:]:
+                who = "Người dùng" if turn.get("role") == "user" else "Bạn"
+                conversation += f"{who}: {turn.get('content', '')}\n"
+
+            prompt = (
+                context_store.summary_hint(context_store.load())
+                + documents
+                + "\n\n"
+                + (f"=== HỎI ĐÁP TRƯỚC ĐÓ ===\n{conversation}\n" if conversation else "")
+                + f"=== CÂU HỎI ===\n{req.question}"
+            )
+
+            q.put({"type": "start"})
+            result = provider.generate(
+                prompt,
+                system_prompt=CHAT_SYSTEM,
+                on_token=lambda piece: q.put({"type": "token", "text": piece}),
+            )
+            q.put({"type": "complete", "text": result.text, "provider": result.provider})
+        except Exception as e:
+            q.put({"type": "error", "message": str(e)})
+
+    threading.Thread(target=_run, daemon=True).start()
+    return StreamingResponse(_stream_from_queue(q), media_type="application/x-ndjson")
