@@ -4,11 +4,15 @@ import os
 import pytest
 
 from core.claude_cli_provider import (
+    NO_SESSION_MARKER,
     ClaudeCLIProvider,
+    SessionExpired,
+    _failure,
     build_command,
     build_env,
     extract_text,
     iter_stream_text,
+    result_error_detail,
 )
 
 
@@ -42,12 +46,31 @@ class TestCommandConstruction:
 
         assert "--system-prompt" not in cmd
 
-    def test_tools_are_denied(self):
+    def test_no_tools_are_offered_at_all(self):
+        # --disallowed-tools only denies their use: the schemas still ship, and
+        # they measured 11,536 tokens on a 13-character prompt.
         cmd = build_command("/bin/claude", "sonnet", "s", stream=False)
 
-        denied = cmd[cmd.index("--disallowed-tools") + 1]
-        for tool in ("Bash", "Read", "Write", "WebFetch"):
-            assert tool in denied
+        assert cmd[cmd.index("--tools") + 1] == ""
+        assert "--disallowed-tools" not in cmd
+
+    def test_a_one_shot_call_throws_its_session_away(self):
+        cmd = build_command("/bin/claude", "sonnet", "s", stream=False)
+
+        assert "--no-session-persistence" in cmd
+        assert "--resume" not in cmd
+
+    def test_the_first_turn_of_a_conversation_keeps_its_session(self):
+        cmd = build_command("/bin/claude", "sonnet", "s", stream=False, keep_session=True)
+
+        assert "--no-session-persistence" not in cmd
+        assert "--resume" not in cmd
+
+    def test_a_later_turn_resumes_and_keeps_persisting(self):
+        cmd = build_command("/bin/claude", "sonnet", "s", stream=False, session_id="abc-123")
+
+        assert cmd[cmd.index("--resume") + 1] == "abc-123"
+        assert "--no-session-persistence" not in cmd
 
     def test_the_prompt_is_not_an_argument(self):
         # A two-hour transcript passed as argv would risk ARG_MAX; it goes on
@@ -105,10 +128,15 @@ class TestResultParsing:
             "usage": {"output_tokens": 53},
         })
 
-        text, tokens = extract_text(payload)
+        text, tokens, session_id = extract_text(payload)
 
         assert text == "Ba quyết định chính..."
         assert tokens == 53
+
+    def test_the_session_id_is_carried_out_so_it_can_be_resumed(self):
+        payload = json.dumps({"result": "xong", "session_id": "9f2c-aa"})
+
+        assert extract_text(payload)[2] == "9f2c-aa"
 
     def test_a_reported_error_raises_instead_of_returning_empty(self):
         # A failed summary that returns "" would be written to disk as if the
@@ -123,10 +151,41 @@ class TestResultParsing:
             extract_text("   ")
 
     def test_plain_text_output_is_accepted(self):
-        text, tokens = extract_text("just a summary")
+        text, tokens, session_id = extract_text("just a summary")
 
         assert text == "just a summary"
         assert tokens is None
+        assert session_id is None
+
+
+class TestFailureDetail:
+    """Streaming and blocking word the same failure differently.
+
+    A dead session came back as an unrecoverable "claude reported an error"
+    because streaming leaves `result` empty and files the reason under `errors`.
+    """
+
+    def test_the_blocking_wording_is_read(self):
+        event = {"is_error": True, "result": "rate limit reached"}
+
+        assert result_error_detail(event) == "rate limit reached"
+
+    def test_the_streaming_wording_is_read(self):
+        event = {"is_error": True, "result": None,
+                 "errors": ["No conversation found with session ID: abc"]}
+
+        assert "No conversation found" in result_error_detail(event)
+
+    def test_a_failure_with_nothing_to_say_still_says_something(self):
+        assert result_error_detail({"is_error": True}) == "claude reported an error"
+
+    def test_a_missing_session_is_recoverable(self):
+        # The caller can rebuild the prompt the session was holding; a rate
+        # limit it can do nothing about.
+        assert isinstance(_failure(f"{NO_SESSION_MARKER}: abc"), SessionExpired)
+
+    def test_any_other_failure_is_not(self):
+        assert not isinstance(_failure("rate limit reached"), SessionExpired)
 
 
 class TestStreamParsing:

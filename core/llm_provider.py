@@ -9,6 +9,9 @@ class LLMResponse:
     model: str
     provider: str
     tokens_used: Optional[int] = None
+    # Set only by providers that can carry a conversation of their own, so a
+    # follow-up question need not resend everything that led up to it.
+    session_id: Optional[str] = None
 
 
 class LLMProvider(ABC):

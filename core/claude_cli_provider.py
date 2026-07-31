@@ -19,10 +19,25 @@ Three flags do the heavy lifting, each for a measured reason:
                               the model sees.
   --strict-mcp-config         No MCP servers, so a summary cannot reach out to
                               anything.
+  --tools ""                  No tools at all. `--disallowed-tools` only denies
+                              their *use*; the schemas still ship with every
+                              request. Measured: a 13-character prompt carried
+                              11,536 tokens of tool definitions. With `--tools ""`
+                              the same prompt carries none.
 
 `--bare` looks like it would do all of this at once. It must not be used: it
 forces authentication through ANTHROPIC_API_KEY and never reads the OAuth
 credentials, which is exactly the bill this provider exists to avoid.
+
+Sessions matter for asking questions about a meeting. Claude's prompt cache is
+keyed on a prefix ending at a breakpoint, and the CLI puts that breakpoint after
+the whole prompt — so appending a new question to the same transcript reuses
+nothing. Measured over three follow-ups on a 16k-token transcript:
+
+    resending the transcript   create=19,072  read=11,647   $0.14 a question
+    --resume, question only    create=   710  read=17,116   $0.02 a question
+
+The transcript stays in the session, cached, and only the question travels.
 """
 
 import json
@@ -51,12 +66,16 @@ CANDIDATE_PATHS = (
     "/usr/local/bin/claude",
 )
 
-# Summarising needs no tools. Denying them keeps a stray instruction inside a
-# transcript from turning into a file read.
-DISALLOWED_TOOLS = (
-    "Bash Edit Write Read Glob Grep WebFetch WebSearch Task "
-    "NotebookEdit TodoWrite Skill"
-)
+# What the CLI says when the session we asked to resume is gone.
+NO_SESSION_MARKER = "No conversation found with session ID"
+
+
+class SessionExpired(RuntimeError):
+    """A resumed session no longer exists, so the caller must start over.
+
+    Distinct from a generic failure because recovering means rebuilding the
+    prompt the session was holding — something only the caller can do.
+    """
 
 
 def find_binary() -> Optional[str]:
@@ -76,11 +95,17 @@ def build_command(
     model: str,
     system_prompt: str,
     stream: bool,
+    session_id: Optional[str] = None,
+    keep_session: bool = False,
 ) -> List[str]:
     """Assemble the argv for one non-interactive run.
 
     The user prompt is not here on purpose — it goes over stdin, because a long
     transcript would otherwise risk blowing past ARG_MAX.
+
+    A one-shot call throws its session away; that is the default, since a
+    summary is never followed up on. Pass `keep_session` to keep the first turn
+    of a conversation, then `session_id` to continue it.
     """
     cmd = [
         binary,
@@ -88,10 +113,13 @@ def build_command(
         "--output-format", "stream-json" if stream else "json",
         "--model", model,
         "--strict-mcp-config",
-        "--no-session-persistence",
         "--setting-sources", "project",
-        "--disallowed-tools", DISALLOWED_TOOLS,
+        "--tools", "",
     ]
+    if session_id:
+        cmd += ["--resume", session_id]
+    elif not keep_session:
+        cmd += ["--no-session-persistence"]
     if stream:
         # Without --include-partial-messages the CLI emits no stream_event lines
         # at all: just the finished assistant message and a result. Streaming
@@ -116,10 +144,11 @@ def build_env() -> dict:
 
 
 def extract_text(stdout: str) -> tuple:
-    """Pull the reply and token count out of `--output-format json` output.
+    """Pull the reply out of `--output-format json` output.
 
-    Returns (text, output_tokens). Raises RuntimeError when the CLI reported a
-    failure, since a failed summary must not be mistaken for an empty one.
+    Returns (text, output_tokens, session_id). Raises RuntimeError when the CLI
+    reported a failure, since a failed summary must not be mistaken for an empty
+    one.
     """
     stdout = stdout.strip()
     if not stdout:
@@ -129,15 +158,42 @@ def extract_text(stdout: str) -> tuple:
         payload = json.loads(stdout)
     except json.JSONDecodeError:
         # A plain-text reply is still usable; only structured errors matter.
-        return stdout, None
+        return stdout, None, None
 
     if isinstance(payload, dict):
         if payload.get("is_error"):
             raise RuntimeError(payload.get("result") or "claude reported an error")
         usage = payload.get("usage") or {}
-        return payload.get("result", ""), usage.get("output_tokens")
+        return (
+            payload.get("result", ""),
+            usage.get("output_tokens"),
+            payload.get("session_id"),
+        )
 
-    return stdout, None
+    return stdout, None, None
+
+
+def result_error_detail(event: dict) -> str:
+    """Why a `result` event failed.
+
+    Streaming and blocking report a dead session differently: blocking puts the
+    reason in `result`, streaming leaves that empty and lists it under `errors`.
+    Reading only the first turned an expired session into an unrecoverable
+    "claude reported an error".
+    """
+    errors = event.get("errors") or []
+    parts = [str(part) for part in errors if part]
+    detail = event.get("result")
+    if detail:
+        parts.insert(0, str(detail))
+    return "; ".join(parts) or "claude reported an error"
+
+
+def _failure(detail: str) -> RuntimeError:
+    """The right exception for a CLI failure, so recoverable ones stay so."""
+    if NO_SESSION_MARKER in detail:
+        return SessionExpired(detail)
+    return RuntimeError(detail)
 
 
 def iter_stream_text(line: str) -> Optional[str]:
@@ -203,6 +259,8 @@ class ClaudeCLIProvider(LLMProvider):
         model: Optional[str] = None,
         temperature: float = 0.3,
         on_token=None,
+        session_id: Optional[str] = None,
+        keep_session: bool = False,
     ) -> LLMResponse:
         # temperature has no equivalent in the CLI; accepted for interface
         # compatibility and ignored rather than silently faked.
@@ -212,23 +270,27 @@ class ClaudeCLIProvider(LLMProvider):
 
         model_name = model or self.default_model
         stream = on_token is not None
-        cmd = build_command(binary, model_name, system_prompt, stream)
+        cmd = build_command(
+            binary, model_name, system_prompt, stream,
+            session_id=session_id, keep_session=keep_session,
+        )
 
         logger.info(
-            "claude generate: model=%s, prompt_len=%d, stream=%s",
-            model_name, len(prompt), stream,
+            "claude generate: model=%s, prompt_len=%d, stream=%s, resume=%s",
+            model_name, len(prompt), stream, bool(session_id),
         )
 
         if stream:
-            text, tokens = self._run_streaming(cmd, prompt, on_token)
+            text, tokens, sid = self._run_streaming(cmd, prompt, on_token)
         else:
-            text, tokens = self._run_blocking(cmd, prompt)
+            text, tokens, sid = self._run_blocking(cmd, prompt)
 
         return LLMResponse(
             text=text,
             model=model_name,
             provider="claude-cli",
             tokens_used=tokens,
+            session_id=sid or session_id,
         )
 
     def _run_blocking(self, cmd: List[str], prompt: str) -> tuple:
@@ -247,7 +309,7 @@ class ClaudeCLIProvider(LLMProvider):
 
         if result.returncode != 0:
             detail = (result.stderr or result.stdout or "").strip()[:500]
-            raise RuntimeError(f"claude exited {result.returncode}: {detail}")
+            raise _failure(detail or f"claude exited {result.returncode}")
 
         return extract_text(result.stdout)
 
@@ -271,6 +333,7 @@ class ClaudeCLIProvider(LLMProvider):
         chunks = []
         tokens = None
         final = None
+        sid = None
         for line in process.stdout:
             piece = iter_stream_text(line)
             if piece:
@@ -283,10 +346,11 @@ class ClaudeCLIProvider(LLMProvider):
                 event = json.loads(line.strip() or "{}")
             except json.JSONDecodeError:
                 continue
+            sid = event.get("session_id") or sid
             if event.get("type") == "result":
                 if event.get("is_error"):
                     process.wait(timeout=10)
-                    raise RuntimeError(event.get("result") or "claude reported an error")
+                    raise _failure(result_error_detail(event))
                 tokens = (event.get("usage") or {}).get("output_tokens")
                 final = event.get("result") or final
 
@@ -298,7 +362,7 @@ class ClaudeCLIProvider(LLMProvider):
 
         if process.returncode != 0:
             detail = (process.stderr.read() or "").strip()[:500]
-            raise RuntimeError(f"claude exited {process.returncode}: {detail}")
+            raise _failure(detail or f"claude exited {process.returncode}")
 
         text = "".join(chunks)
         if not text and final:
@@ -306,7 +370,7 @@ class ClaudeCLIProvider(LLMProvider):
             # than returning nothing, and let the caller see it.
             on_token(final)
             text = final
-        return text, tokens
+        return text, tokens, sid
 
     def list_models(self) -> List[str]:
         return ["sonnet", "opus", "haiku"]

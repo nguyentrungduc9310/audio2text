@@ -18,7 +18,7 @@ from core.subtitle import generate_srt
 from core.queue_manager import QueueManager, JobStatus
 from core.ollama_provider import OllamaProvider
 from core.api_provider import APIProvider
-from core.claude_cli_provider import ClaudeCLIProvider
+from core.claude_cli_provider import ClaudeCLIProvider, SessionExpired
 from core.summarizer import Summarizer
 from core.translator import Translator as LLMTranslator
 from core.temp_manager import cleanup_temp_dir, make_temp_file, cleanup_stale_files
@@ -1096,6 +1096,48 @@ CHAT_SYSTEM = (
 )
 
 
+# One live claude session per meeting, so a follow-up question travels alone
+# instead of dragging the whole transcript behind it. Capped because the session
+# grows by one exchange a turn and nothing else ever prunes it.
+MAX_SESSION_TURNS = 20
+
+_chat_sessions: Dict[str, Dict] = {}
+_chat_sessions_lock = threading.Lock()
+
+
+def _chat_session(directory: str, fresh: bool) -> Optional[str]:
+    """The session to continue for this meeting, or None to start over."""
+    with _chat_sessions_lock:
+        entry = _chat_sessions.get(directory)
+        if fresh or not entry or entry["turns"] >= MAX_SESSION_TURNS:
+            _chat_sessions.pop(directory, None)
+            return None
+        return entry["id"]
+
+
+def _remember_chat_session(directory: str, session_id: str, continued: bool) -> None:
+    with _chat_sessions_lock:
+        previous = _chat_sessions.get(directory) if continued else None
+        turns = previous["turns"] + 1 if previous else 1
+        _chat_sessions[directory] = {"id": session_id, "turns": turns}
+
+
+def _chat_prompt(documents: str, history, question: str) -> str:
+    """Everything the model needs when it is not carrying the meeting already."""
+    conversation = ""
+    for turn in (history or [])[-6:]:
+        who = "Người dùng" if turn.get("role") == "user" else "Bạn"
+        conversation += f"{who}: {turn.get('content', '')}\n"
+
+    return (
+        context_store.summary_hint(context_store.load())
+        + documents
+        + "\n\n"
+        + (f"=== HỎI ĐÁP TRƯỚC ĐÓ ===\n{conversation}\n" if conversation else "")
+        + f"=== CÂU HỎI ===\n{question}"
+    )
+
+
 def _meeting_documents(directory: str) -> Optional[str]:
     """Read a meeting back for questioning, refusing anything outside the folder."""
     base = os.path.realpath(recorder.base_dir)
@@ -1128,28 +1170,50 @@ def meeting_chat_stream(req: MeetingChatRequest):
                 q.put({"type": "error", "message": "Chưa có LLM nào khả dụng."})
                 return
 
-            # The whole meeting goes in every time. A long one is tens of
-            # thousands of characters against a 180k window, so trimming it
-            # would cost answers and save nothing.
-            conversation = ""
-            for turn in (req.history or [])[-6:]:
-                who = "Người dùng" if turn.get("role") == "user" else "Bạn"
-                conversation += f"{who}: {turn.get('content', '')}\n"
+            # Only the Claude CLI can hold the meeting in a session of its own.
+            # The others get the whole thing every time, as they always did.
+            target = os.path.realpath(req.directory)
+            sessions = provider.provider_name() == "claude-cli"
+            # An empty history means a first question or a cleared conversation;
+            # either way the session behind it is no longer the one to continue.
+            resume = _chat_session(target, fresh=not req.history) if sessions else None
 
-            prompt = (
-                context_store.summary_hint(context_store.load())
-                + documents
-                + "\n\n"
-                + (f"=== HỎI ĐÁP TRƯỚC ĐÓ ===\n{conversation}\n" if conversation else "")
-                + f"=== CÂU HỎI ===\n{req.question}"
-            )
+            streamed = []
+
+            def emit(piece):
+                streamed.append(piece)
+                q.put({"type": "token", "text": piece})
+
+            def ask_afresh():
+                return provider.generate(
+                    _chat_prompt(documents, req.history, req.question),
+                    system_prompt=CHAT_SYSTEM,
+                    on_token=emit,
+                    **({"keep_session": True} if sessions else {}),
+                )
 
             q.put({"type": "start"})
-            result = provider.generate(
-                prompt,
-                system_prompt=CHAT_SYSTEM,
-                on_token=lambda piece: q.put({"type": "token", "text": piece}),
-            )
+            try:
+                if resume:
+                    result = provider.generate(
+                        req.question,
+                        system_prompt=CHAT_SYSTEM,
+                        on_token=emit,
+                        session_id=resume,
+                    )
+                else:
+                    result = ask_afresh()
+            except SessionExpired:
+                # The session died between questions. Resending the meeting is
+                # the recovery, but only while nothing has reached the browser.
+                if streamed:
+                    raise
+                logging.info("chat session for %s expired; starting a new one", target)
+                resume, result = None, ask_afresh()
+
+            if sessions and result.session_id:
+                _remember_chat_session(target, result.session_id, continued=bool(resume))
+
             q.put({"type": "complete", "text": result.text, "provider": result.provider})
         except Exception as e:
             q.put({"type": "error", "message": str(e)})
