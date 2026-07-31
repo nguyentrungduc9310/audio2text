@@ -59,6 +59,21 @@ def record_item_title(state: dict) -> str:
     return "Dừng và tạo biên bản" if state.get("recording") else "Ghi ngay"
 
 
+def notification_text(report: dict) -> str:
+    """One line saying what came out of a finished meeting."""
+    report = report or {}
+    if report.get("error"):
+        return f"Xử lý thất bại: {report['error']}"
+    if report.get("summary_error"):
+        return "Đã có biên bản, nhưng tóm tắt thất bại."
+    if report.get("translate_error"):
+        return "Đã tóm tắt, nhưng chưa dịch được."
+    if not report.get("has_speech"):
+        return "Bản ghi không có tiếng nói nào."
+    segments = report.get("segments") or 0
+    return f"Biên bản và tóm tắt đã sẵn sàng ({segments} đoạn)."
+
+
 def launch_agent_path() -> str:
     return os.path.expanduser(f"~/Library/LaunchAgents/{LAUNCH_AGENT_LABEL}.plist")
 
@@ -157,7 +172,9 @@ def install(api: Api, window, app_path: str, on_quit):
             NSVariableStatusItemLength, NSControlStateValueOn,
             NSControlStateValueOff,
         )
-        from Foundation import NSObject, NSTimer
+        from Foundation import (
+            NSObject, NSTimer, NSUserNotification, NSUserNotificationCenter,
+        )
     except ImportError:
         return None
 
@@ -191,11 +208,52 @@ def install(api: Api, window, app_path: str, on_quit):
 
             self.item.setMenu_(self.menu)
 
+            # Notifications must come from inside the bundle. Posted with
+            # osascript they belong to Script Editor, so clicking one opened
+            # Script Editor and showed nothing.
+            # Prime this from whatever the server already finished, so a restart
+            # does not re-announce yesterday's meeting.
+            self.lastNotified = (self.api.status().get("last") or {}).get("directory")
+            centre = NSUserNotificationCenter.defaultUserNotificationCenter()
+            if centre is not None:
+                centre.setDelegate_(self)
+
             self.timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
                 3.0, self, "refresh:", None, True
             )
             self.refresh_(None)
             return self
+
+        @objc.python_method
+        def announce(self, report):
+            """Say a meeting is ready, once, with a click that opens it."""
+            directory = (report or {}).get("directory")
+            if not directory or directory == self.lastNotified:
+                return
+            self.lastNotified = directory
+
+            note = NSUserNotification.alloc().init()
+            note.setTitle_("Audio2Text")
+            note.setSubtitle_(os.path.basename(directory))
+            note.setInformativeText_(notification_text(report))
+            note.setUserInfo_({"directory": directory})
+            note.setSoundName_("NSUserNotificationDefaultSoundName")
+
+            centre = NSUserNotificationCenter.defaultUserNotificationCenter()
+            if centre is not None:
+                centre.deliverNotification_(note)
+
+        # -- notification centre delegate
+
+        def userNotificationCenter_shouldPresentNotification_(self, centre, note):
+            # Without this the banner is suppressed whenever we are frontmost.
+            return True
+
+        def userNotificationCenter_didActivateNotification_(self, centre, note):
+            info = note.userInfo() or {}
+            directory = info.get("directory")
+            if directory and os.path.isdir(directory):
+                subprocess.run(["open", directory], check=False)
 
         # PyObjC turns every method on an NSObject subclass into a selector, and
         # a selector named "addItem" cannot take two arguments. This one is for
@@ -224,6 +282,7 @@ def install(api: Api, window, app_path: str, on_quit):
             self.loginItem.setState_(
                 NSControlStateValueOn if login_item_enabled() else NSControlStateValueOff
             )
+            self.announce(self.state.get("last"))
 
         # -- actions
 

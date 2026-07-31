@@ -126,3 +126,34 @@ class TestApi:
         api = menubar.Api("http://127.0.0.1:1", timeout=0.2)
 
         assert api.meetings_dir() == "/tmp/Cuochop"
+
+
+class TestCompletionNotice:
+    """Notifications used to be posted with osascript, which made them belong to
+    Script Editor: clicking one opened Script Editor and showed nothing. They now
+    come from inside the bundle, and this is the text they carry."""
+
+    def test_a_finished_meeting_reports_its_size(self):
+        report = {"has_speech": True, "segments": 248}
+
+        assert "248" in menubar.notification_text(report)
+
+    def test_a_failed_summary_says_the_transcript_survived(self):
+        report = {"has_speech": True, "segments": 10, "summary_error": "rate limited"}
+
+        assert "biên bản" in menubar.notification_text(report)
+
+    def test_a_failed_translation_is_distinguished(self):
+        report = {"has_speech": True, "segments": 10, "translate_error": "boom"}
+
+        assert "dịch" in menubar.notification_text(report)
+
+    def test_silence_is_reported_as_silence(self):
+        assert "không có tiếng nói" in menubar.notification_text({"has_speech": False})
+
+    def test_a_crashed_pipeline_carries_its_error(self):
+        assert "boom" in menubar.notification_text({"error": "boom"})
+
+    def test_an_empty_report_does_not_crash(self):
+        assert menubar.notification_text({}) != ""
+        assert menubar.notification_text(None) != ""

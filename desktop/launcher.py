@@ -220,6 +220,10 @@ def main():
     env = _with_tool_path(dict(os.environ))
     env["API_URL"] = f"http://127.0.0.1:{api_port}"
     env["PYTHONUNBUFFERED"] = "1"
+    # The menu bar posts notifications from inside the bundle, where they belong
+    # to Audio2Text and can open the meeting folder when clicked. The server's
+    # osascript fallback would post a second one owned by Script Editor.
+    env["A2T_NO_NOTIFY"] = "1"
 
     if shutil.which("ffmpeg", path=env["PATH"]) is None:
         _fail("ffmpeg is not installed, or is somewhere Audio2Text cannot see.",

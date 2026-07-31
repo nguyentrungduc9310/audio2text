@@ -97,17 +97,70 @@ def resolve_input_index(ffmpeg_output: str, device_name: str) -> Optional[str]:
     return fallback
 
 
+# ffmpeg needs about three seconds to open the input device. Anything much
+# larger is not a start lag, it is a capture that died partway through.
+MAX_PLAUSIBLE_OFFSET = 15.0
+
+
 def alignment_offset(them_seconds: Optional[float], me_seconds: Optional[float]) -> float:
     """Seconds to add to the microphone's timestamps so both tracks line up.
 
-    The two captures are stopped together but do not start together: ffmpeg has
-    to open the input device, the tap has to be created. Since they end at the
-    same instant, whichever file is shorter is the one that started later, and
-    the difference in duration is exactly that lag.
+    The two captures do not start together: ffmpeg has to open the input device,
+    the tap has to be created. They are stopped together, so whichever file is
+    shorter started later and the difference in duration is that lag.
+
+    That reasoning only holds if both ran to the end. On a real 33-minute
+    meeting ffmpeg stopped early, the files differed by 230 seconds, and every
+    microphone segment was shifted almost four minutes into the meeting —
+    which also stopped the echo filter from matching anything. An implausible
+    difference now means "unknown", not "a very late start".
     """
     if not them_seconds or not me_seconds:
         return 0.0
-    return float(them_seconds) - float(me_seconds)
+    offset = float(them_seconds) - float(me_seconds)
+    if abs(offset) > MAX_PLAUSIBLE_OFFSET:
+        logger.warning(
+            "track lengths differ by %.0fs — too much for a start lag, so not "
+            "shifting; one capture probably ended early", offset,
+        )
+        return 0.0
+    return offset
+
+
+def _ngrams(text: str, size: int = 4) -> set:
+    text = re.sub(r"\s", "", text or "")
+    return {text[i:i + size] for i in range(len(text) - size + 1)}
+
+
+def content_overlap(mine: List[Dict], theirs: List[Dict]) -> float:
+    """How much of the microphone's text also appears on the tap, 0 to 1."""
+    mic = _ngrams(" ".join(s.get("text", "") for s in mine or []))
+    tap = _ngrams(" ".join(s.get("text", "") for s in theirs or []))
+    if not mic or not tap:
+        return 0.0
+    return len(mic & tap) / len(mic)
+
+
+def tracks_are_duplicates(
+    mine: List[Dict],
+    theirs: List[Dict],
+    threshold: float = 0.5,
+    min_segments: int = 8,
+) -> bool:
+    """Whether the microphone just re-recorded what came out of the speakers.
+
+    Without headphones it hears the whole meeting, so both tracks carry the same
+    conversation and there is no speaker information in the pair at all. Trying
+    to label them anyway produces a transcript of double the length in which
+    every remote participant is also attributed to the user.
+
+    Measured on a real 33-minute Teams call with no headphones: 73% of the
+    microphone's 4-grams also appeared on the tap. With headphones the two
+    tracks share only common turns of phrase.
+    """
+    if len(mine or []) < min_segments or len(theirs or []) < min_segments:
+        return False
+    return content_overlap(mine, theirs) >= threshold
 
 
 def shift_segments(segments: List[Dict], offset: float) -> List[Dict]:
@@ -168,42 +221,62 @@ def _overlaps(a: Dict, b: Dict, tolerance: float) -> bool:
     return a_start - tolerance <= b_end and b_start - tolerance <= a_end
 
 
+MIN_ECHO_LENGTH = 8
+
+
 def drop_echo_segments(
     mine: List[Dict],
     theirs: List[Dict],
-    similarity: float = 0.55,
-    tolerance: float = 3.0,
+    containment: float = 0.5,
+    tolerance: float = 6.0,
 ) -> List[Dict]:
     """Remove far-side speech that leaked into the microphone.
 
     Unless the user is on headphones, the laptop speakers play the other
     participants straight back into the microphone. Both tracks then transcribe
     the same sentence, and the far side ends up attributed to the user as well
-    as to themselves — every line duplicated, half of them mislabelled.
+    as to themselves.
 
-    The two copies are never textually identical, because they are separate
-    recognitions of differently-degraded audio, so this matches on overlapping
-    time plus similar wording and keeps the tap's cleaner copy.
+    Comparing segments pairwise does not work. The two tracks are separate
+    recognitions of differently-degraded audio, and Whisper splits them in
+    completely different places: on a real meeting one track's segment covered
+    four of the other's, and pairwise similarity across the whole file had a
+    median of 0.12 while being the same conversation throughout.
+
+    So compare each microphone segment against everything the tap heard *near
+    it in time*, by shared character n-grams. Where the segments fall does not
+    matter then, only whether the words were already captured.
+
+    This is the second line of defence, not the first. On that same meeting it
+    still only matched 4% of segments, because the two tracks were not aligned
+    by any constant offset — dropped frames stretch one timeline against the
+    other, so nothing time-based can be trusted. Wholesale duplication is caught
+    by tracks_are_duplicates(), which compares content and ignores time
+    entirely. This handles the narrower case of partial bleed.
     """
     if not mine or not theirs:
         return list(mine or [])
 
-    from difflib import SequenceMatcher
-
     kept = []
     for segment in mine:
-        text = _normalise(segment.get("text", ""))
+        text = re.sub(r"\s", "", segment.get("text", "") or "")
         if not text:
             continue
-        echo = False
-        for other in theirs:
-            if not _overlaps(segment, other, tolerance):
-                continue
-            ratio = SequenceMatcher(None, text, _normalise(other.get("text", ""))).ratio()
-            if ratio >= similarity:
-                echo = True
-                break
-        if not echo:
+        grams = _ngrams(text, 3)
+        # Too short to judge: "はい" says nothing about where it came from.
+        if len(text) < MIN_ECHO_LENGTH or not grams:
+            kept.append(segment)
+            continue
+
+        nearby = " ".join(
+            other.get("text", "") for other in theirs
+            if _overlaps(segment, other, tolerance)
+        )
+        if not nearby:
+            kept.append(segment)
+            continue
+
+        if len(grams & _ngrams(nearby, 3)) / len(grams) < containment:
             kept.append(segment)
     return kept
 
@@ -231,8 +304,12 @@ def format_labelled_transcript(segments: List[Dict]) -> str:
     buffer: List[str] = []
 
     def flush():
-        if buffer:
-            lines.append(f"[{current_speaker}] " + " ".join(buffer))
+        if not buffer:
+            return
+        body = " ".join(buffer)
+        # No speaker means the tracks held no speaker information; an empty
+        # "[] " prefix would only look like a bug.
+        lines.append(f"[{current_speaker}] {body}" if current_speaker else body)
 
     for seg in segments:
         speaker = seg.get("speaker") or ""

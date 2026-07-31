@@ -7,6 +7,7 @@ from core.meeting_recorder import (
     CallDetector,
     MeetingRecorder,
     alignment_offset,
+    content_overlap,
     drop_degenerate_segments,
     drop_echo_segments,
     format_labelled_transcript,
@@ -16,6 +17,7 @@ from core.meeting_recorder import (
     parse_event,
     resolve_input_index,
     shift_segments,
+    tracks_are_duplicates,
     unique_dir,
 )
 
@@ -137,6 +139,20 @@ class TestAlignment:
 
     def test_equal_lengths_need_no_shift(self):
         assert alignment_offset(100.0, 100.0) == 0.0
+
+    def test_an_implausible_difference_means_unknown_not_a_late_start(self):
+        # On a real 33-minute meeting ffmpeg stopped early. The files differed by
+        # 230s, which was read as a very late start and shifted every microphone
+        # segment four minutes into the meeting — putting the opening remarks
+        # after the discussion and stopping the echo filter matching anything.
+        assert alignment_offset(them_seconds=1973.0, me_seconds=1743.0) == 0.0
+
+    def test_the_cap_applies_in_both_directions(self):
+        assert alignment_offset(them_seconds=100.0, me_seconds=900.0) == 0.0
+
+    def test_a_lag_within_reason_is_still_applied(self):
+        # ffmpeg genuinely needs about three seconds to open the device.
+        assert alignment_offset(them_seconds=1000.0, me_seconds=997.0) == pytest.approx(3.0)
 
     def test_a_missing_track_yields_no_shift(self):
         assert alignment_offset(None, 100.0) == 0.0
@@ -289,6 +305,86 @@ class TestDegenerateSegments:
 
     def test_an_empty_list_is_handled(self):
         assert drop_degenerate_segments([]) == []
+
+
+class TestDuplicateTracks:
+    """Measured on a real 33-minute Teams call recorded without headphones.
+
+    The microphone heard the whole meeting off the speakers, so both tracks
+    carried the same conversation: 73% of the microphone's 4-grams also appeared
+    on the tap. The transcript came out at 248 [Họ] lines and exactly 248 [Tôi]
+    lines — every sentence twice, half of them attributed to the wrong person.
+
+    Nothing time-based caught it: the two timelines had drifted apart, so
+    segment-level matching found 4% of it. Comparing content and ignoring time
+    is what works.
+    """
+
+    def _talk(self, texts, offset=0.0):
+        return [
+            {"start": offset + i * 5, "end": offset + i * 5 + 4, "text": t}
+            for i, t in enumerate(texts)
+        ]
+
+    def test_a_microphone_that_re_recorded_the_speakers_is_detected(self):
+        lines = [
+            "コンディションの保存のやつは非常にいい感じです",
+            "今もう確認済みですかまだ確認中ですか",
+            "チケットのステータス更新しておきます",
+            "コンディショングラフの表示の仕方について相談です",
+            "1週間1ヶ月3ヶ月6ヶ月ってタブがあるんですが",
+            "これを指定した期間分この範囲に収めたくて",
+            "横のスクロールをなくしたいって場合",
+            "同じ幅の中で1週間分も1年分も見えるようにしたい",
+        ]
+        # Same conversation, recognised slightly differently and out of step.
+        mic = self._talk([t.replace("です", "でず").replace("ます", "まず") for t in lines], offset=37)
+
+        assert tracks_are_duplicates(mic, self._talk(lines)) is True
+
+    def test_headphones_leave_the_two_tracks_distinct(self):
+        theirs = self._talk([
+            "コンディションの保存はいい感じです",
+            "確認済みですか",
+            "チケットのステータスを更新します",
+            "グラフの表示について相談があります",
+            "タブが1週間から1年まであります",
+            "指定した期間に収めたいです",
+            "横スクロールをなくしたい",
+            "同じ幅で見えるようにしたい",
+        ])
+        mine = self._talk([
+            "はい承知しました対応します",
+            "こちらで調整してみますね",
+            "来週までに直しておきます",
+            "その方向で進めましょう",
+            "私のほうで確認しておきます",
+            "ありがとうございました",
+            "少し時間をください",
+            "資料を共有します",
+        ])
+
+        assert tracks_are_duplicates(mine, theirs) is False
+
+    def test_a_short_recording_is_never_judged(self):
+        # Two greetings that happen to match say nothing about the setup.
+        same = self._talk(["おはようございます", "よろしくお願いします"])
+
+        assert tracks_are_duplicates(same, same) is False
+
+    def test_an_empty_track_is_not_a_duplicate(self):
+        assert tracks_are_duplicates([], self._talk(["a"] * 10)) is False
+
+    def test_overlap_is_reported_as_a_fraction(self):
+        lines = ["コンディションの保存のやつは非常にいい感じです"] * 10
+
+        assert content_overlap(self._talk(lines), self._talk(lines)) == pytest.approx(1.0)
+
+    def test_overlap_of_unrelated_talk_is_low(self):
+        a = self._talk(["まったく別の話をしています"] * 10)
+        b = self._talk(["グラフの表示について相談です"] * 10)
+
+        assert content_overlap(a, b) < 0.3
 
 
 class TestSpeakerMerge:

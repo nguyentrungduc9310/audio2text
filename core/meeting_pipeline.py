@@ -17,11 +17,13 @@ from core.meeting_recorder import (
     THEM_LABEL,
     alignment_offset,
     audio_duration,
+    content_overlap,
     drop_degenerate_segments,
     drop_echo_segments,
     format_labelled_transcript,
     merge_speaker_segments,
     shift_segments,
+    tracks_are_duplicates,
 )
 from core.subtitle import generate_srt
 from core.summarizer import Summarizer
@@ -33,6 +35,35 @@ SUMMARY_INSTRUCTION = (
     "Đây là biên bản một cuộc họp, đã tách theo người nói: "
     f"[{ME_LABEL}] là người ghi âm, [{THEM_LABEL}] là những người còn lại.\n\n"
 )
+
+# Without headphones both tracks hear the same room, so there is nothing to
+# label with. Saying so is better than inventing labels — and the participants
+# name each other constantly, which is a better source of attribution anyway.
+SUMMARY_INSTRUCTION_UNLABELLED = (
+    "Đây là biên bản một cuộc họp. Bản ghi không tách được người nói, "
+    "nên hãy suy ra ai nói gì từ chính nội dung — trong họp mọi người "
+    "thường gọi tên nhau. Chỉ gán tên khi ngữ cảnh đủ rõ; nếu không chắc "
+    "thì viết chung, đừng đoán bừa.\n\n"
+)
+
+
+def roster_hint(glossary: Optional[Dict[str, str]]) -> str:
+    """Tell the summariser who is in the room, from the saved glossary.
+
+    Whisper mangles names it has never seen, so the same person turns up spelled
+    three ways in one transcript. Listing the real ones lets the summary put
+    them back together.
+    """
+    if not glossary:
+        return ""
+    names = []
+    for source, target in glossary.items():
+        names.append(f"{source} ({target})" if target and target != source else source)
+    return (
+        "Những tên/thuật ngữ sau là của công ty này, bản ghi có thể viết sai "
+        "chính tả chúng — hãy dùng đúng dạng này: "
+        + ", ".join(names) + ".\n\n"
+    )
 
 FOLLOWUP_NOTE = """# Cuộc họp {name}
 
@@ -125,10 +156,12 @@ def cleanup_tracks(paths: List[Optional[str]]) -> int:
 
 def srt_segments(merged: List[Dict]) -> List[Dict]:
     """Segments for SRT output, with the speaker carried into the cue text."""
-    return [
-        {**seg, "text": f"[{seg.get('speaker', '')}] {seg.get('text', '')}".strip()}
-        for seg in merged
-    ]
+    out = []
+    for seg in merged:
+        speaker = seg.get("speaker") or ""
+        text = seg.get("text", "")
+        out.append({**seg, "text": f"[{speaker}] {text}".strip() if speaker else text})
+    return out
 
 
 def notify(title: str, message: str) -> None:
@@ -216,6 +249,7 @@ def process_meeting(
         "translate_error": None,
         "freed_bytes": 0,
         "has_speech": False,
+        "duplicate_tracks": False,
     }
 
     status("đang nhận dạng tiếng nói")
@@ -235,14 +269,21 @@ def process_meeting(
         status(f"bù lệch mic {offset:+.1f}s")
     me_segments = shift_segments(me_segments, offset)
 
-    # Without headphones the speakers feed the far side back into the
-    # microphone, so the same sentence arrives on both tracks.
-    before = len(me_segments)
-    me_segments = drop_echo_segments(me_segments, them_segments)
-    if before != len(me_segments):
-        status(f"bỏ {before - len(me_segments)} đoạn vọng từ loa")
-
-    merged = merge_speaker_segments(me_segments, them_segments)
+    # Without headphones the microphone hears the whole meeting off the
+    # speakers. The two tracks then carry the same conversation and hold no
+    # speaker information at all, so labelling them would double the transcript
+    # and attribute every remote participant to the user as well.
+    if tracks_are_duplicates(me_segments, them_segments):
+        overlap = content_overlap(me_segments, them_segments)
+        status(f"mic trùng {overlap:.0%} với loa — dùng một track, bỏ nhãn người nói")
+        report["duplicate_tracks"] = True
+        merged = [{**s, "speaker": ""} for s in them_segments]
+    else:
+        before = len(me_segments)
+        me_segments = drop_echo_segments(me_segments, them_segments)
+        if before != len(me_segments):
+            status(f"bỏ {before - len(me_segments)} đoạn vọng từ loa")
+        merged = merge_speaker_segments(me_segments, them_segments)
     report["segments"] = len(merged)
     report["language"] = them_lang or me_lang
     report["has_speech"] = bool(merged)
@@ -284,9 +325,13 @@ def process_meeting(
 
     status("đang tóm tắt")
     summary = None
+    preamble = (
+        SUMMARY_INSTRUCTION_UNLABELLED if report["duplicate_tracks"]
+        else SUMMARY_INSTRUCTION
+    ) + roster_hint(glossary)
     try:
         summary = Summarizer(provider).summarize(
-            SUMMARY_INSTRUCTION + transcript,
+            preamble + transcript,
             source_lang=source_lang,
         ).text
     except Exception as exc:

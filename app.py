@@ -647,45 +647,57 @@ with tab_meeting:
         st.markdown("---")
         st.subheader("Các cuộc họp gần đây")
 
-        meetings = _meeting_get("/meeting/list", limit=15).get("meetings", [])
-        if not meetings:
-            st.caption("Chưa có cuộc họp nào được ghi.")
+        # This list has to refresh too. Rendered once at page load it showed the
+        # folder as it looked mid-processing — empty, still named by timestamp —
+        # and never updated, so a finished meeting read "Chưa có biên bản" while
+        # its transcript and summary sat on disk.
+        @st.fragment(run_every=5)
+        def meeting_list_panel():
+            _render_meeting_list()
 
-        for meeting in meetings:
-            badge = "✅" if meeting["has_summary"] else "📄"
-            with st.expander(f"{badge} {meeting['name']}"):
-                if not meeting["has_transcript"]:
-                    st.caption("Chưa có biên bản.")
-                    continue
+        meeting_list_panel()
 
-                views = ["summary", "transcript"]
-                if meeting.get("has_original"):
-                    views.insert(1, "original")
-                what = st.radio(
-                    "Xem", views,
-                    format_func=lambda x: {
-                        "summary": "Tóm tắt", "original": "Tóm tắt (gốc)",
-                    }.get(x, "Biên bản"),
-                    horizontal=True, key=f"what_{meeting['name']}",
-                    label_visibility="collapsed",
+
+def _render_meeting_list():
+    meetings = _meeting_get("/meeting/list", limit=15).get("meetings", [])
+    if not meetings:
+        st.caption("Chưa có cuộc họp nào được ghi.")
+
+    for meeting in meetings:
+        badge = "✅" if meeting["has_summary"] else "📄"
+        with st.expander(f"{badge} {meeting['name']}"):
+            if not meeting["has_transcript"]:
+                st.caption("Đang xử lý…")
+                continue
+
+            views = ["summary", "transcript"]
+            if meeting.get("has_original"):
+                views.insert(1, "original")
+            what = st.radio(
+                "Xem", views,
+                format_func=lambda x: {
+                    "summary": "Tóm tắt", "original": "Tóm tắt (gốc)",
+                }.get(x, "Biên bản"),
+                horizontal=True, key=f"what_{meeting['name']}",
+                label_visibility="collapsed",
+            )
+            content = _meeting_get(
+                "/meeting/read", directory=meeting["directory"], what=what
+            )
+            if content.get("error"):
+                st.caption(content["error"])
+            else:
+                is_summary = what in ("summary", "original")
+                st.markdown(content["content"] if is_summary
+                            else f"```\n{content['content']}\n```")
+                st.download_button(
+                    "Tải về", content["content"],
+                    file_name=f"{meeting['name']}-{what}.md" if is_summary
+                    else f"{meeting['name']}-transcript.txt",
+                    key=f"dl_{meeting['name']}_{what}",
                 )
-                content = _meeting_get(
-                    "/meeting/read", directory=meeting["directory"], what=what
-                )
-                if content.get("error"):
-                    st.caption(content["error"])
-                else:
-                    is_summary = what in ("summary", "original")
-                    st.markdown(content["content"] if is_summary
-                                else f"```\n{content['content']}\n```")
-                    st.download_button(
-                        "Tải về", content["content"],
-                        file_name=f"{meeting['name']}-{what}.md" if is_summary
-                        else f"{meeting['name']}-transcript.txt",
-                        key=f"dl_{meeting['name']}_{what}",
-                    )
-                st.code(f"cd {meeting['directory']} && claude", language="bash")
-                st.caption("Chạy lệnh trên để hỏi tiếp Claude về cuộc họp này.")
+            st.code(f"cd {meeting['directory']} && claude", language="bash")
+            st.caption("Chạy lệnh trên để hỏi tiếp Claude về cuộc họp này.")
 
 
 # ----------------------------
