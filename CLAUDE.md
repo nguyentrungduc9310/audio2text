@@ -188,7 +188,7 @@ the mixdown failed or nothing was recognised, since a retry would need them.
 ### Summarising with the Claude CLI
 
 `ClaudeCLIProvider` shells out to `claude -p`, which bills the Claude
-subscription rather than an API key. Three flags matter:
+subscription rather than an API key. Four flags matter:
 
 - `--setting-sources project`, run from an empty temp directory, keeps user
   settings unloaded so SessionStart hooks never fire. With hooks, a trivial
@@ -197,16 +197,56 @@ subscription rather than an API key. Three flags matter:
 - `--system-prompt` replaces Claude Code's agent prompt rather than appending,
   dropping cached input from ~30k tokens to zero.
 - `--strict-mcp-config` keeps MCP servers out.
+- `--tools ""` offers no tools at all. `--disallowed-tools`, which this used
+  before, only denies their *use* — the schemas still ship with every request.
+  Measured: a 13-character prompt carried 11,536 tokens of tool definitions.
 
 Streaming needs `--include-partial-messages` as well as `--verbose`. Without it
 the CLI emits no `stream_event` lines at all — only the finished assistant
 message and a `result` — so the streaming path returned an empty answer while
 reporting success. The `result` line is now also kept as a fallback.
 
+The two output modes also word failures differently, which `result_error_detail`
+exists to paper over: blocking puts the reason in `result`, streaming leaves that
+null and files it under `errors`. Reading only the first turned a recoverable
+expired session into a dead end.
+
 **Never use `--bare`.** It suppresses hooks too, but forces authentication
 through `ANTHROPIC_API_KEY` and never reads the OAuth credentials — the API bill
 this provider exists to avoid. `build_env()` strips `ANTHROPIC_API_KEY` for the
 same reason.
+
+### Asking follow-up questions cheaply
+
+Claude's prompt cache is keyed on a prefix ending at a breakpoint, and the CLI
+puts that breakpoint after the whole prompt. So appending a new question to the
+same transcript reuses *nothing* — the meeting is re-read at full price every
+time. Measured over three follow-ups on a 16k-token transcript:
+
+| | cache created | cache read | per question |
+|---|---:|---:|---:|
+| resending the transcript | 19,072 | 11,647 | $0.14 |
+| `--resume`, question only | 710 | 17,116 | $0.02 |
+
+The 11,647 that *did* come back cached was the tool schemas, not the meeting.
+
+So `/meeting/chat/stream` keeps one CLI session per meeting (`_chat_sessions` in
+`server.py`). The first question sends the meeting with `keep_session=True`;
+every follow-up sends only the question with `session_id=`. Observed prompt
+lengths across four turns: 20,803 → 45 → 35 → 66 characters.
+
+Three things keep that honest:
+
+- **An empty `history` means start over.** It marks both a first question and
+  the "Xoá hội thoại" button, and the model must forget when the user does.
+- **`MAX_SESSION_TURNS = 20`.** The session grows by one exchange a turn and
+  nothing prunes it, so it is rebuilt rather than left to trail forever.
+- **`SessionExpired` is recoverable.** A session that vanished between questions
+  is retried once with the full meeting — but only while nothing has reached the
+  browser, since half a streamed answer cannot be taken back.
+
+Only `claude-cli` does any of this. Ollama and the API providers still get the
+whole meeting plus the last six turns, via `_chat_prompt`.
 
 ### macOS app bundle
 

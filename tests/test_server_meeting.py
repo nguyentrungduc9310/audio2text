@@ -261,6 +261,85 @@ class TestMeetingChat:
         assert "chỉ có biên bản" in server._meeting_documents(str(directory))
 
 
+class TestChatSessions:
+    """A follow-up question should not drag the transcript along behind it.
+
+    Resending it measured 19k fresh tokens a turn against 710 when the meeting
+    stays in a claude session, so what decides between the two matters.
+    """
+
+    @pytest.fixture(autouse=True)
+    def empty_store(self):
+        server._chat_sessions.clear()
+        yield
+        server._chat_sessions.clear()
+
+    def test_the_first_question_has_nothing_to_continue(self):
+        assert server._chat_session("/m/a", fresh=True) is None
+
+    def test_a_follow_up_continues_the_session_just_stored(self):
+        server._remember_chat_session("/m/a", "sid-1", continued=False)
+
+        assert server._chat_session("/m/a", fresh=False) == "sid-1"
+
+    def test_clearing_the_conversation_abandons_the_session(self):
+        # "Xoá hội thoại" empties the history, and the model must forget too —
+        # otherwise the next question is answered in light of the old ones.
+        server._remember_chat_session("/m/a", "sid-1", continued=False)
+
+        assert server._chat_session("/m/a", fresh=True) is None
+        assert server._chat_session("/m/a", fresh=False) is None
+
+    def test_meetings_do_not_share_a_session(self):
+        server._remember_chat_session("/m/a", "sid-a", continued=False)
+
+        assert server._chat_session("/m/b", fresh=False) is None
+
+    def test_a_long_conversation_starts_over(self):
+        # The session grows by one exchange a turn and nothing prunes it, so
+        # the transcript is resent once rather than carrying an endless tail.
+        server._remember_chat_session("/m/a", "sid-1", continued=False)
+        for _ in range(server.MAX_SESSION_TURNS - 1):
+            server._remember_chat_session("/m/a", "sid-1", continued=True)
+
+        assert server._chat_session("/m/a", fresh=False) is None
+
+    def test_a_new_session_resets_the_turn_count(self):
+        server._remember_chat_session("/m/a", "old", continued=False)
+        for _ in range(server.MAX_SESSION_TURNS):
+            server._remember_chat_session("/m/a", "old", continued=True)
+        server._remember_chat_session("/m/a", "new", continued=False)
+
+        assert server._chat_session("/m/a", fresh=False) == "new"
+
+
+class TestChatPrompt:
+
+    def test_the_meeting_and_the_question_both_go_in(self):
+        prompt = server._chat_prompt("=== BIÊN BẢN ===\nnội dung", [], "Ai chủ trì?")
+
+        assert "nội dung" in prompt
+        assert "Ai chủ trì?" in prompt
+
+    def test_earlier_turns_are_replayed_for_providers_without_sessions(self):
+        history = [{"role": "user", "content": "Q1"}, {"role": "assistant", "content": "A1"}]
+
+        prompt = server._chat_prompt("biên bản", history, "Q2")
+
+        assert "Q1" in prompt and "A1" in prompt
+
+    def test_only_the_last_six_turns_are_replayed(self):
+        history = [{"role": "user", "content": f"Q{i}"} for i in range(10)]
+
+        prompt = server._chat_prompt("biên bản", history, "mới")
+
+        assert "Q9" in prompt
+        assert "Q3" not in prompt
+
+    def test_no_history_adds_no_empty_heading(self):
+        assert "HỎI ĐÁP TRƯỚC ĐÓ" not in server._chat_prompt("biên bản", [], "Q")
+
+
 class TestContextEndpoints:
 
     @pytest.fixture(autouse=True)
