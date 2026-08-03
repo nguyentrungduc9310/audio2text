@@ -113,6 +113,22 @@ MEETING_CONTEXTS = {
     "legal": "Legal / Contracts",
 }
 
+# The domain a meeting is about (above) decides how terms are translated. This
+# decides the shape of the summary, which is a different question: a feedback
+# meeting has to come out as a work order, detailed enough for a coding agent to
+# go and find the cause.
+MEETING_KINDS = {
+    "auto": "Tự nhận diện",
+    "feedback": "Feedback / báo lỗi",
+    "spec": "Spec / yêu cầu",
+    "general": "Thường",
+}
+
+MEETING_KIND_TAGS = {
+    "feedback": " · 🐞 feedback",
+    "spec": " · 📐 spec",
+}
+
 TARGET_LANGUAGES = {
     "vi": "Vietnamese",
     "en": "English",
@@ -229,6 +245,15 @@ meeting_context = st.sidebar.selectbox(
     format_func=lambda x: MEETING_CONTEXTS[x],
     disabled=not llm_available,
     help="Context helps the LLM translate domain terms correctly"
+)
+
+meeting_kind = st.sidebar.selectbox(
+    "Loại cuộc họp (biên bản tự động)",
+    list(MEETING_KINDS.keys()),
+    format_func=lambda x: MEETING_KINDS[x],
+    disabled=not llm_available,
+    help="Quyết định bố cục bản tóm tắt. Feedback cho ra danh sách vấn đề đủ chi "
+         "tiết để Claude Code đi tìm và sửa.",
 )
 
 summarize_model = None
@@ -606,7 +631,8 @@ def _render_meeting_list():
 
     for meeting in meetings:
         badge = "✅" if meeting["has_summary"] else "📄"
-        with st.expander(f"{badge} {meeting['name']}"):
+        kind_tag = MEETING_KIND_TAGS.get(meeting.get("kind"), "")
+        with st.expander(f"{badge} {meeting['name']}{kind_tag}"):
             if not meeting["has_transcript"]:
                 st.caption("Đang xử lý…")
                 continue
@@ -637,8 +663,39 @@ def _render_meeting_list():
                     else f"{meeting['name']}-transcript.txt",
                     key=f"dl_{meeting['name']}_{what}",
                 )
+            col_open, col_copy = st.columns(2)
+            with col_open:
+                if st.button("📂 Mở thư mục gốc", key=f"open_{meeting['name']}",
+                             use_container_width=True):
+                    result = _meeting_post("/meeting/open",
+                                           {"directory": meeting["directory"]})
+                    if not result.get("ok"):
+                        st.error(result.get("error", "không mở được"))
+            with col_copy:
+                if st.button("📋 Chép cho Claude Code", key=f"cc_{meeting['name']}",
+                             use_container_width=True):
+                    st.session_state[f"handoff_{meeting['name']}"] = _meeting_post(
+                        "/meeting/handoff", {"directory": meeting["directory"]}
+                    )
+
+            handoff = st.session_state.get(f"handoff_{meeting['name']}")
+            if handoff:
+                if not handoff.get("ok"):
+                    st.error(handoff.get("error", "không chuẩn bị được nội dung"))
+                elif handoff.get("copied"):
+                    st.success(
+                        f"Đã chép {handoff['chars']:,} ký tự — dán thẳng vào Claude Code."
+                    )
+                else:
+                    # No clipboard here (a container, say). The text is still the
+                    # point, so show it rather than reporting failure.
+                    st.warning("Không dùng được clipboard — chép tay từ ô dưới.")
+                if handoff.get("text"):
+                    with st.expander("Xem nội dung sẽ dán"):
+                        st.code(handoff["text"], language="markdown")
+
             st.code(f"cd {meeting['directory']} && claude", language="bash")
-            st.caption("Chạy lệnh trên để hỏi tiếp Claude về cuộc họp này.")
+            st.caption("Hoặc chạy lệnh trên để hỏi Claude ngay trong thư mục đó.")
 
 
 with tab_meeting:
@@ -660,6 +717,7 @@ with tab_meeting:
             "preferred_provider": provider_choice,
             "target_lang": target_lang,
             "meeting_context": meeting_context,
+            "meeting_kind": meeting_kind,
         })
 
         @st.fragment(run_every=3)

@@ -3,6 +3,7 @@ import os
 from core.meeting_pipeline import (
     cleanup_tracks,
     process_meeting,
+    read_meta,
     rename_meeting,
     slugify,
     srt_segments,
@@ -47,10 +48,19 @@ class FakeProvider:
     def context_window(self):
         return 180000
 
+    def prompt_for(self, step):
+        """The prompt sent for a given step. Order shifts as steps are added."""
+        for sent, kind in zip(self.prompts, self.steps):
+            if kind == step:
+                return sent
+        raise AssertionError(f"no {step} call was made; saw {self.steps}")
+
     @staticmethod
     def _step(system_prompt):
         # Match on "summarizer" rather than "translate": the summariser's own
         # prompt contains the words "Do NOT translate".
+        if "phân loại" in system_prompt:
+            return "classify"
         if "tiêu đề" in system_prompt:
             return "title"
         if "summarizer" in system_prompt.lower():
@@ -66,11 +76,12 @@ class FakeProvider:
         if self.fail_step == step:
             raise RuntimeError(f"{step} exploded")
         from core.llm_provider import LLMResponse
-        text = {
+        text = dict({
             "summarize": "TÓM TẮT",
             "translate": "BẢN DỊCH",
             "title": "Họp tiến độ dự án",
-        }[step]
+            "classify": "general",
+        }, **getattr(self, "answers", {}))[step]
         return LLMResponse(text=text, model="sonnet", provider="claude-cli")
 
 
@@ -140,8 +151,69 @@ class TestOutputs:
 
         process_meeting(str(tmp_path), them, me, transcriber, provider)
 
-        assert "[Tôi]" in provider.prompts[0]
-        assert "[Họ]" in provider.prompts[0]
+        summarising = provider.prompt_for("summarize")
+        assert "[Tôi]" in summarising
+        assert "[Họ]" in summarising
+
+
+class TestMeetingKind:
+    """The kind decides the summary's shape, so it has to survive the run."""
+
+    def _meeting(self, tmp_path):
+        them, me = make_tracks(tmp_path)
+        transcriber = FakeTranscriber({
+            "them.wav": [{"start": 0, "end": 1, "text": "Màn hình lưu bị lỗi"}],
+        })
+        return them, me, transcriber
+
+    def test_the_detected_kind_is_reported(self, tmp_path):
+        them, me, transcriber = self._meeting(tmp_path)
+        provider = FakeProvider()
+        provider.answers = {"classify": "feedback"}
+
+        report = process_meeting(str(tmp_path), them, me, transcriber, provider)
+
+        assert report["kind"] == "feedback"
+
+    def test_the_format_reaches_the_summariser(self, tmp_path):
+        them, me, transcriber = self._meeting(tmp_path)
+        provider = FakeProvider()
+        provider.answers = {"classify": "feedback"}
+
+        process_meeting(str(tmp_path), them, me, transcriber, provider)
+
+        assert "Cách tái hiện" in provider.prompt_for("summarize")
+
+    def test_an_explicit_kind_skips_detection(self, tmp_path):
+        # The escape hatch for when the model decides wrong.
+        them, me, transcriber = self._meeting(tmp_path)
+        provider = FakeProvider()
+
+        report = process_meeting(str(tmp_path), them, me, transcriber, provider,
+                                 meeting_kind="spec")
+
+        assert report["kind"] == "spec"
+        assert "classify" not in provider.steps
+        assert "Quyết định đã chốt" in provider.prompt_for("summarize")
+
+    def test_the_kind_is_written_where_the_ui_can_read_it(self, tmp_path):
+        # Nothing else in the folder records it, and the list is drawn long
+        # after this process has gone.
+        them, me, transcriber = self._meeting(tmp_path)
+        provider = FakeProvider()
+        provider.answers = {"classify": "feedback"}
+
+        report = process_meeting(str(tmp_path), them, me, transcriber, provider)
+
+        assert read_meta(report["directory"])["kind"] == "feedback"
+
+    def test_a_folder_without_meta_reads_as_empty(self, tmp_path):
+        assert read_meta(str(tmp_path)) == {}
+
+    def test_unreadable_meta_does_not_crash_the_listing(self, tmp_path):
+        (tmp_path / "meta.json").write_text("{not json", encoding="utf-8")
+
+        assert read_meta(str(tmp_path)) == {}
 
 
 class TestFailureHandling:
@@ -244,7 +316,7 @@ class TestTranslation:
 
         process_meeting(str(tmp_path), them, me, transcriber, provider, target_lang="vi")
 
-        assert provider.steps[:2] == ["summarize", "translate"]
+        assert provider.steps.index("summarize") < provider.steps.index("translate")
 
     def test_a_meeting_already_in_the_target_language_is_not_translated(self, tmp_path):
         them, me = make_tracks(tmp_path)

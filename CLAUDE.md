@@ -248,6 +248,57 @@ Three things keep that honest:
 Only `claude-cli` does any of this. Ollama and the API providers still get the
 whole meeting plus the last six turns, via `_chat_prompt`.
 
+### Meeting kinds, and the shape of a summary
+
+One format does not fit every meeting. Topics-decisions-action-items reads well
+for a weekly sync and is useless as the input to a bug fix, because what a fix
+needs is exactly what prose smooths over: which screen, what was expected, what
+happened instead, how to reproduce it.
+
+`core/meeting_kind.py` decides between `feedback`, `spec` and `general` before
+summarising, and the kind picks the template. The decision is made by the model
+from `sample()` — the first 6k characters plus the last 2k — because the opening
+states the purpose and the wrap-up is where "so we'll fix X" lands. It costs one
+short call, measured at 3.5-6.4s per meeting.
+
+`guess_kind()` is the fallback for no LLM or an unparseable answer, and it is
+deliberately biased towards `general`: a wrong `feedback` template invents
+structure nobody discussed, while a general summary of a feedback meeting is
+merely less useful. It needs three keyword hits, not one — on the five real
+meetings tested it disagreed with the model on two, which is why it is only ever
+a fallback.
+
+The feedback template requires, per issue: screen, current behaviour, wanted
+behaviour, repro steps, conditions, who raised it, severity, and whether a fix
+was agreed. Every field that the meeting did not cover must be written as
+"không rõ". That rule is the important one — an invented repro step sends the
+agent to the wrong file, which is worse than admitting the meeting never said.
+Verified on a real 2,467-character Japanese feedback meeting: 11 issues, each
+field filled or explicitly 不明, plus a section listing what needs clarifying.
+
+The kind is written to `meta.json` in the meeting folder, because nothing else in
+there records it and the UI is drawn long after the pipeline has gone. Meetings
+recorded before `meta.json` existed are classified lazily by `_known_kind()` when
+the handoff button is pressed, and the answer is kept — re-running the whole
+pipeline over an old meeting to learn its kind would be absurd.
+
+`A2T`'s sidebar has an override (`meeting_kind`, default `auto`) for when the
+model decides wrong.
+
+### Handing a meeting to Claude Code
+
+`POST /meeting/handoff` returns the whole meeting as one block and puts it on the
+clipboard with `pbcopy` — server and browser are the same machine, so that is the
+clipboard the user is about to paste from. The block leads with a task line that
+depends on the kind: a feedback meeting is a work order, and saying so up front
+is what turns a summary into something an agent acts on rather than merely reads.
+When `pbcopy` is missing (a container), the text is still returned and the UI
+shows it for manual copying rather than reporting failure.
+
+`POST /meeting/open` reveals the folder in Finder. Both take a path from the
+browser, so both go through `_meeting_dir()`, the same realpath guard as
+`_meeting_documents()`.
+
 ### macOS app bundle
 
 `./desktop/build_app.sh --install` builds `Audio2Text.app` into `dist/` and copies
@@ -344,7 +395,10 @@ Audio → Whisper → Text [original language]
                                + Segments [target language] → SRT
 ```
 
-- Meeting context types: general, technical, sales, medical, legal
+- Meeting context types: general, technical, sales, medical, legal — the *domain*,
+  which decides how terms are translated
+- Meeting kinds: feedback, spec, general — the *format*, detected per meeting;
+  see "Meeting kinds, and the shape of a summary"
 - Target languages: Vietnamese (default), English, Chinese, Japanese, Korean, French, German, Spanish, Thai
 - Glossary support: user-provided term mappings for domain-specific translation
 - LLM providers: Ollama (local, default qwen3.5:4b) or API (OpenAI/Claude/Gemini)

@@ -4,6 +4,7 @@ import time
 import pytest
 
 import server
+from core import meeting_kind as meeting_kinds
 
 
 @pytest.fixture
@@ -259,6 +260,83 @@ class TestMeetingChat:
         (directory / "transcript.txt").write_text("chỉ có biên bản", encoding="utf-8")
 
         assert "chỉ có biên bản" in server._meeting_documents(str(directory))
+
+
+class TestFolderAndHandoff:
+    """The two buttons in a meeting card. Both take a path from the browser, so
+    both are guarded the same way as reading a meeting."""
+
+    def _meeting(self, meetings_dir, kind="feedback"):
+        directory = meetings_dir / "2026-08-03-0900-hop"
+        directory.mkdir()
+        (directory / "transcript.txt").write_text("[Họ] Màn hình lưu bị lỗi", encoding="utf-8")
+        (directory / "summary.md").write_text("## Danh sách vấn đề\n1. Lưu không chạy",
+                                              encoding="utf-8")
+        (directory / "meta.json").write_text(f'{{"kind": "{kind}"}}', encoding="utf-8")
+        return directory
+
+    def test_a_meeting_folder_resolves(self, meetings_dir):
+        directory = self._meeting(meetings_dir)
+
+        assert server._meeting_dir(str(directory)) == os.path.realpath(str(directory))
+
+    def test_a_folder_outside_the_meetings_directory_is_refused(self, meetings_dir):
+        assert server._meeting_dir("/etc") is None
+
+    def test_traversal_is_refused(self, meetings_dir):
+        assert server._meeting_dir(str(meetings_dir / ".." / "..")) is None
+
+    def test_a_folder_that_is_not_there_is_refused(self, meetings_dir):
+        assert server._meeting_dir(str(meetings_dir / "khong-co")) is None
+
+    def test_the_handoff_leads_with_the_task_for_this_kind(self, meetings_dir):
+        directory = self._meeting(meetings_dir, kind="feedback")
+
+        text = server._handoff_text(str(directory))
+
+        assert text.startswith(meeting_kinds.handoff_task("feedback"))
+
+    def test_the_handoff_carries_the_whole_meeting(self, meetings_dir):
+        directory = self._meeting(meetings_dir)
+
+        text = server._handoff_text(str(directory))
+
+        assert "Danh sách vấn đề" in text
+        assert "Màn hình lưu bị lỗi" in text
+
+    def test_the_handoff_names_the_meeting(self, meetings_dir):
+        directory = self._meeting(meetings_dir)
+
+        assert "2026-08-03-0900-hop" in server._handoff_text(str(directory))
+
+    def test_a_meeting_recorded_before_kinds_existed_is_classified_once(
+        self, meetings_dir, monkeypatch
+    ):
+        # Re-running the whole pipeline over an old meeting to learn its kind
+        # would be absurd, so it is worked out here and kept.
+        directory = self._meeting(meetings_dir)
+        (directory / "meta.json").unlink()
+        monkeypatch.setattr(server, "_get_active_provider", lambda *a, **k: None)
+
+        text = server._handoff_text(str(directory))
+
+        assert text.startswith(meeting_kinds.handoff_task("general"))
+        assert server.read_meta(str(directory))["kind"] == "general"
+
+    def test_a_recorded_kind_is_not_worked_out_again(self, meetings_dir, monkeypatch):
+        directory = self._meeting(meetings_dir, kind="feedback")
+
+        def explode(*a, **k):
+            raise AssertionError("should not classify a meeting that already knows")
+
+        monkeypatch.setattr(meeting_kinds, "classify", explode)
+
+        assert server._handoff_text(str(directory)).startswith(
+            meeting_kinds.handoff_task("feedback")
+        )
+
+    def test_a_folder_outside_yields_no_handoff(self, meetings_dir):
+        assert server._handoff_text("/etc") is None
 
 
 class TestChatSessions:
