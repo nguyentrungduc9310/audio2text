@@ -128,6 +128,56 @@ class TestApi:
         assert api.meetings_dir() == "/tmp/Cuochop"
 
 
+class TestMeetingReadySignal:
+    """The menu bar is what announces a finished meeting.
+
+    Banner notifications belong to whichever bundle posted them, macOS decides
+    that from the process image, and CPython re-execs itself into Python.app —
+    so they arrived as an unauthorised "Python" prompt that did nothing when
+    clicked. The menu bar has no such problem.
+    """
+
+    def test_a_finished_meeting_is_announced(self):
+        report = {"directory": "/m/2026-07-31-0810"}
+
+        assert menubar.unopened_meeting(report, opened="") == "/m/2026-07-31-0810"
+
+    def test_the_same_meeting_is_not_announced_twice(self):
+        report = {"directory": "/m/a"}
+
+        assert menubar.unopened_meeting(report, opened="/m/a") == ""
+
+    def test_a_later_meeting_is_announced_again(self):
+        assert menubar.unopened_meeting({"directory": "/m/b"}, opened="/m/a") == "/m/b"
+
+    def test_nothing_finished_means_nothing_to_announce(self):
+        assert menubar.unopened_meeting(None, opened="") == ""
+        assert menubar.unopened_meeting({}, opened="") == ""
+
+    def test_the_icon_changes_so_it_is_noticed(self):
+        assert menubar.status_icon({}, ready=True) == menubar.READY_ICON
+        assert menubar.status_icon({}, ready=False) == menubar.IDLE_ICON
+
+    def test_recording_outranks_a_waiting_result(self):
+        # Whatever is happening now matters more than what already finished.
+        assert menubar.status_icon({"recording": True}, ready=True) == menubar.RECORDING_ICON
+
+    def test_work_in_progress_outranks_a_waiting_result(self):
+        state = {"status": "đang tóm tắt"}
+
+        assert menubar.status_icon(state, ready=True) == menubar.WORKING_ICON
+
+    def test_the_menu_says_what_came_out(self):
+        state = {"available": True, "last": {"has_speech": True, "segments": 248}}
+
+        assert "248" in menubar.status_title(state, ready=True)
+
+    def test_the_menu_line_names_the_meeting(self):
+        title = menubar.ready_item_title("/Users/x/Meetings/2026-07-31-0810-hop-tuan")
+
+        assert "2026-07-31-0810-hop-tuan" in title
+
+
 class TestCompletionNotice:
     """Notifications used to be posted with osascript, which made them belong to
     Script Editor: clicking one opened Script Editor and showed nothing. They now
@@ -136,24 +186,24 @@ class TestCompletionNotice:
     def test_a_finished_meeting_reports_its_size(self):
         report = {"has_speech": True, "segments": 248}
 
-        assert "248" in menubar.notification_text(report)
+        assert "248" in menubar.outcome_text(report)
 
     def test_a_failed_summary_says_the_transcript_survived(self):
         report = {"has_speech": True, "segments": 10, "summary_error": "rate limited"}
 
-        assert "biên bản" in menubar.notification_text(report)
+        assert "biên bản" in menubar.outcome_text(report)
 
     def test_a_failed_translation_is_distinguished(self):
         report = {"has_speech": True, "segments": 10, "translate_error": "boom"}
 
-        assert "dịch" in menubar.notification_text(report)
+        assert "dịch" in menubar.outcome_text(report)
 
     def test_silence_is_reported_as_silence(self):
-        assert "không có tiếng nói" in menubar.notification_text({"has_speech": False})
+        assert "không có tiếng nói" in menubar.outcome_text({"has_speech": False})
 
     def test_a_crashed_pipeline_carries_its_error(self):
-        assert "boom" in menubar.notification_text({"error": "boom"})
+        assert "boom" in menubar.outcome_text({"error": "boom"})
 
     def test_an_empty_report_does_not_crash(self):
-        assert menubar.notification_text({}) != ""
-        assert menubar.notification_text(None) != ""
+        assert menubar.outcome_text({}) != ""
+        assert menubar.outcome_text(None) != ""

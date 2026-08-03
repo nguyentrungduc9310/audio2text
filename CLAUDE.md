@@ -279,6 +279,34 @@ shows the UI in a WebKit window. Closing the window kills the children. Server
 output goes to `~/Library/Logs/Audio2Text/{api,ui}.log`; startup failures surface
 as a dialog with the log tail rather than a silent exit.
 
+**Downloads need turning on.** pywebview defaults `ALLOW_DOWNLOADS` to `False`,
+and WKWebView then treats a download link as ordinary navigation: the "Tải về"
+button displayed the file in the window instead of saving it, and with no
+declared charset WebKit guessed the encoding and mangled every Vietnamese
+accent. `launcher.py` sets the flag before `create_window`.
+
+**A finished meeting is announced by the menu bar, not by a banner.** Three
+attempts failed, each for a different reason, and the third is not fixable here:
+
+- `osascript` notifications belong to Script Editor, so clicking one opened
+  Script Editor.
+- Posted from Python they belong to `com.apple.python3`. CPython's framework
+  build re-execs itself into `Python3.framework/.../Resources/Python.app` —
+  `_NSGetExecutablePath` confirms it — so the process image is Python's no
+  matter what the bundle says. Overriding `CFBundleIdentifier` changes
+  `NSBundle.bundleIdentifier()` but not what notificationd sees.
+- Posted from a Swift helper copied inside the bundle, `UNUserNotificationCenter`
+  returns `UNErrorDomain error 1` (not allowed) and the legacy API delivers
+  nothing at all. `~/Library/Preferences/com.apple.ncprefs.plist` lists no client
+  for either bundle: the app has never held notification permission, so what the
+  user saw was macOS asking on "Python"'s behalf. Clicking the body of a
+  permission prompt does nothing, which is exactly what was reported.
+
+So `status_icon` turns `✅` and a hidden menu item appears naming the meeting;
+clicking it opens the folder and marks it seen (`unopened_meeting`). Reinstating
+banners needs a real signing identity and an interpreter inside the bundle —
+i.e. py2app or PyInstaller.
+
 Two things the bundle has to work around:
 
 - **Architecture.** A shell-script executable has no Mach-O header, so

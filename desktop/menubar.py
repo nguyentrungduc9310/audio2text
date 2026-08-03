@@ -21,6 +21,7 @@ LAUNCH_AGENT_LABEL = "com.climbfactory.audio2text"
 IDLE_ICON = "🎙"
 RECORDING_ICON = "🔴"
 WORKING_ICON = "⚙️"
+READY_ICON = "✅"
 
 
 # --- pure helpers -----------------------------------------------------------
@@ -31,15 +32,17 @@ def format_elapsed(seconds) -> str:
     return f"{seconds // 60:02d}:{seconds % 60:02d}"
 
 
-def status_icon(state: dict) -> str:
+def status_icon(state: dict, ready: bool = False) -> str:
     if state.get("recording"):
         return RECORDING_ICON
     if state.get("status") not in (None, "", "idle"):
         return WORKING_ICON
+    if ready:
+        return READY_ICON
     return IDLE_ICON
 
 
-def status_title(state: dict) -> str:
+def status_title(state: dict, ready: bool = False) -> str:
     """One line describing what the app is doing, for the top of the menu."""
     if not state:
         return "Chưa kết nối được"
@@ -48,6 +51,8 @@ def status_title(state: dict) -> str:
     working = state.get("status")
     if working not in (None, "", "idle"):
         return working
+    if ready:
+        return outcome_text(state.get("last"))
     if state.get("in_call"):
         return "Đang có cuộc gọi — sắp tự ghi"
     if not state.get("available"):
@@ -55,11 +60,25 @@ def status_title(state: dict) -> str:
     return "Chưa ghi"
 
 
-def record_item_title(state: dict) -> str:
-    return "Dừng và tạo biên bản" if state.get("recording") else "Ghi ngay"
+def unopened_meeting(report: dict, opened: str) -> str:
+    """The finished meeting the user has not been shown yet, if any.
+
+    This is what the menu bar announces. Banner notifications cannot do the job:
+    they belong to whichever bundle posted them, macOS decides that from the
+    process image, and CPython re-execs itself into Python.app — so they arrived
+    as "Python", unauthorised, and clicking them did nothing at all.
+    """
+    directory = (report or {}).get("directory")
+    if not directory or directory == opened:
+        return ""
+    return directory
 
 
-def notification_text(report: dict) -> str:
+def ready_item_title(directory: str) -> str:
+    return f"📂 Mở biên bản vừa xong: {os.path.basename(directory)}"
+
+
+def outcome_text(report: dict) -> str:
     """One line saying what came out of a finished meeting."""
     report = report or {}
     if report.get("error"):
@@ -72,6 +91,10 @@ def notification_text(report: dict) -> str:
         return "Bản ghi không có tiếng nói nào."
     segments = report.get("segments") or 0
     return f"Biên bản và tóm tắt đã sẵn sàng ({segments} đoạn)."
+
+
+def record_item_title(state: dict) -> str:
+    return "Dừng và tạo biên bản" if state.get("recording") else "Ghi ngay"
 
 
 def launch_agent_path() -> str:
@@ -172,9 +195,7 @@ def install(api: Api, window, app_path: str, on_quit):
             NSVariableStatusItemLength, NSControlStateValueOn,
             NSControlStateValueOff,
         )
-        from Foundation import (
-            NSObject, NSTimer, NSUserNotification, NSUserNotificationCenter,
-        )
+        from Foundation import NSObject, NSTimer
     except ImportError:
         return None
 
@@ -196,6 +217,10 @@ def install(api: Api, window, app_path: str, on_quit):
 
             self.statusItem = self.addItem("Đang khởi động…", None)
             self.statusItem.setEnabled_(False)
+            # Hidden until a meeting finishes. This is the click that a banner
+            # notification was supposed to provide and never could.
+            self.readyItem = self.addItem("", "openReady:")
+            self.readyItem.setHidden_(True)
             self.menu.addItem_(NSMenuItem.separatorItem())
             self.openItem = self.addItem("Mở cửa sổ", "openWindow:")
             self.recordItem = self.addItem("Ghi ngay", "toggleRecord:")
@@ -208,52 +233,16 @@ def install(api: Api, window, app_path: str, on_quit):
 
             self.item.setMenu_(self.menu)
 
-            # Notifications must come from inside the bundle. Posted with
-            # osascript they belong to Script Editor, so clicking one opened
-            # Script Editor and showed nothing.
             # Prime this from whatever the server already finished, so a restart
-            # does not re-announce yesterday's meeting.
-            self.lastNotified = (self.api.status().get("last") or {}).get("directory")
-            centre = NSUserNotificationCenter.defaultUserNotificationCenter()
-            if centre is not None:
-                centre.setDelegate_(self)
+            # does not announce yesterday's meeting as new.
+            self.openedDirectory = (self.api.status().get("last") or {}).get("directory")
+            self.readyDirectory = ""
 
             self.timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
                 3.0, self, "refresh:", None, True
             )
             self.refresh_(None)
             return self
-
-        @objc.python_method
-        def announce(self, report):
-            """Say a meeting is ready, once, with a click that opens it."""
-            directory = (report or {}).get("directory")
-            if not directory or directory == self.lastNotified:
-                return
-            self.lastNotified = directory
-
-            note = NSUserNotification.alloc().init()
-            note.setTitle_("Audio2Text")
-            note.setSubtitle_(os.path.basename(directory))
-            note.setInformativeText_(notification_text(report))
-            note.setUserInfo_({"directory": directory})
-            note.setSoundName_("NSUserNotificationDefaultSoundName")
-
-            centre = NSUserNotificationCenter.defaultUserNotificationCenter()
-            if centre is not None:
-                centre.deliverNotification_(note)
-
-        # -- notification centre delegate
-
-        def userNotificationCenter_shouldPresentNotification_(self, centre, note):
-            # Without this the banner is suppressed whenever we are frontmost.
-            return True
-
-        def userNotificationCenter_didActivateNotification_(self, centre, note):
-            info = note.userInfo() or {}
-            directory = info.get("directory")
-            if directory and os.path.isdir(directory):
-                subprocess.run(["open", directory], check=False)
 
         # PyObjC turns every method on an NSObject subclass into a selector, and
         # a selector named "addItem" cannot take two arguments. This one is for
@@ -272,8 +261,16 @@ def install(api: Api, window, app_path: str, on_quit):
 
         def refresh_(self, _timer):
             self.state = self.api.status()
-            self.item.button().setTitle_(status_icon(self.state))
-            self.statusItem.setTitle_(status_title(self.state))
+            self.readyDirectory = unopened_meeting(
+                self.state.get("last"), self.openedDirectory
+            )
+            ready = bool(self.readyDirectory)
+
+            self.item.button().setTitle_(status_icon(self.state, ready))
+            self.statusItem.setTitle_(status_title(self.state, ready))
+            self.readyItem.setHidden_(not ready)
+            if ready:
+                self.readyItem.setTitle_(ready_item_title(self.readyDirectory))
             self.recordItem.setTitle_(record_item_title(self.state))
             self.recordItem.setEnabled_(bool(self.state.get("available")))
             self.autoItem.setState_(
@@ -308,6 +305,15 @@ def install(api: Api, window, app_path: str, on_quit):
             directory = self.api.meetings_dir()
             os.makedirs(directory, exist_ok=True)
             subprocess.run(["open", directory], check=False)
+
+        def openReady_(self, _sender):
+            directory = self.readyDirectory
+            # Marked as seen either way: a folder that has since been moved
+            # should not leave the menu bar claiming news forever.
+            self.openedDirectory = directory
+            if directory and os.path.isdir(directory):
+                subprocess.run(["open", directory], check=False)
+            self.refresh_(None)
 
         def toggleLogin_(self, _sender):
             set_login_item(not login_item_enabled(), self.app_path)
