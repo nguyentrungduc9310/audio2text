@@ -255,6 +255,12 @@ def main():
 
     import webview
 
+    # WKWebView refuses downloads unless asked, and pywebview defaults to off.
+    # A "Tải về" button then fell through to ordinary navigation: the webview
+    # displayed the file instead of saving it, and without a declared charset
+    # WebKit guessed the encoding and mangled every Vietnamese accent.
+    webview.settings["ALLOW_DOWNLOADS"] = True
+
     window = webview.create_window(
         "Audio2Text",
         f"http://127.0.0.1:{ui_port}",
