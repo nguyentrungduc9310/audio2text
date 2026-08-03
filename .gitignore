@@ -68,3 +68,11 @@ desktop/Audio2Text.icns
 desktop/*.iconset/
 # Compiled meeting recorder (rebuilt by setup.sh)
 desktop/recorder/build/
+
+# -----------------------------
+# Claude Code
+# -----------------------------
+# Session logs, locks and per-machine permission settings. Regenerated on every
+# run and full of absolute paths and session ids, so there is nothing here that
+# another checkout could use.
+.claude/
