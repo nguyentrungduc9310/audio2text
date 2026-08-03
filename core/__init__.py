@@ -29,7 +29,8 @@ from core.meeting_recorder import (
     merge_speaker_segments,
     shift_segments,
 )
-from core.meeting_pipeline import process_meeting
+from core.meeting_pipeline import process_meeting, read_meta, write_meta
+from core import meeting_kind
 from core import glossary_store
 from core.summarizer import Summarizer
 from core.translator import Translator

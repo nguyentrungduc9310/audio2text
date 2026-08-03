@@ -5,6 +5,7 @@ worth protecting: if summarisation fails the transcript still lands on disk, and
 a failed summary is reported rather than written as an empty file.
 """
 
+import json
 import logging
 import os
 import re
@@ -26,6 +27,7 @@ from core.meeting_recorder import (
     tracks_are_duplicates,
 )
 from core import context_store
+from core import meeting_kind as kinds
 from core.subtitle import generate_srt
 from core.summarizer import Summarizer
 from core.translator import Translator
@@ -225,6 +227,7 @@ def process_meeting(
     glossary: Optional[Dict[str, str]] = None,
     target_lang: Optional[str] = "vi",
     meeting_context: str = "general",
+    meeting_kind: str = "auto",
     context: Optional[str] = None,
     on_status: Optional[Callable[[str], None]] = None,
 ) -> dict:
@@ -249,6 +252,7 @@ def process_meeting(
         "language": None,
         "target_lang": target_lang,
         "title": None,
+        "kind": None,
         "summary_error": None,
         "translate_error": None,
         "freed_bytes": 0,
@@ -331,6 +335,16 @@ def process_meeting(
 
     source_lang = report["language"]
 
+    # What kind of meeting this was decides the shape of the summary. A feedback
+    # meeting summarised as a weekly sync loses exactly the details a fix needs.
+    if meeting_kind and meeting_kind != "auto":
+        kind = meeting_kind
+    else:
+        status("đang nhận diện loại cuộc họp")
+        kind = kinds.classify(provider, transcript, model=None)
+    report["kind"] = kind
+    status(f"loại cuộc họp: {kind}")
+
     status("đang tóm tắt")
     summary = None
     preamble = (
@@ -338,6 +352,7 @@ def process_meeting(
          else SUMMARY_INSTRUCTION)
         + context_store.summary_hint(context)
         + roster_hint(glossary)
+        + kinds.summary_format(kind)
     )
     try:
         summary = Summarizer(provider).summarize(
@@ -390,6 +405,15 @@ def process_meeting(
         if report[key]:
             report[key] = os.path.join(directory, os.path.basename(report[key]))
 
+    # The kind is not recoverable by looking at the files, and the UI needs it
+    # long after this process has gone.
+    write_meta(directory, {
+        "kind": report["kind"],
+        "title": report["title"],
+        "language": report["language"],
+        "segments": report["segments"],
+    })
+
     if report["summary_error"]:
         notify("Audio2Text", "Đã có biên bản, nhưng tóm tắt thất bại.")
     elif report["translate_error"]:
@@ -399,6 +423,31 @@ def process_meeting(
         notify("Audio2Text", f"Biên bản và tóm tắt đã sẵn sàng ({len(merged)} đoạn).")
 
     return report
+
+
+META_FILE = "meta.json"
+
+
+def write_meta(directory: str, meta: dict) -> Optional[str]:
+    """Record what cannot be read back off the other files. Never raises."""
+    path = os.path.join(directory, META_FILE)
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(meta, handle, ensure_ascii=False, indent=2)
+        return path
+    except OSError as exc:
+        logger.warning("could not write %s: %s", path, exc)
+        return None
+
+
+def read_meta(directory: str) -> dict:
+    """What write_meta stored, or an empty dict for meetings recorded before it."""
+    try:
+        with open(os.path.join(directory, META_FILE), encoding="utf-8") as handle:
+            meta = json.load(handle)
+        return meta if isinstance(meta, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def meeting_title(provider, transcript: str) -> Optional[str]:

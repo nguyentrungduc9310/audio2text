@@ -6,6 +6,7 @@ import os
 import json
 import logging
 import queue as queue_mod
+import subprocess
 import time
 import threading
 
@@ -23,7 +24,8 @@ from core.summarizer import Summarizer
 from core.translator import Translator as LLMTranslator
 from core.temp_manager import cleanup_temp_dir, make_temp_file, cleanup_stale_files
 from core.meeting_recorder import CallDetector, MeetingRecorder
-from core.meeting_pipeline import process_meeting
+from core.meeting_pipeline import process_meeting, read_meta, write_meta
+from core import meeting_kind as meeting_kinds
 from core import glossary_store
 from core import context_store
 
@@ -840,6 +842,9 @@ class MeetingStartRequest(BaseModel):
     preferred_provider: Optional[str] = None
     target_lang: Optional[str] = "vi"
     meeting_context: str = "general"
+    # "auto" lets the model decide; the explicit kinds are the escape hatch for
+    # when it decides wrong.
+    meeting_kind: str = "auto"
 
 
 _meeting_options = MeetingStartRequest()
@@ -885,6 +890,7 @@ def _finish_recording(trigger):
                 glossary=_meeting_options.glossary or glossary_store.load() or None,
                 target_lang=_meeting_options.target_lang,
                 meeting_context=_meeting_options.meeting_context,
+                meeting_kind=_meeting_options.meeting_kind,
                 context=context_store.load() or None,
                 on_status=lambda message: _set_state(status=message),
             )
@@ -1011,6 +1017,7 @@ def meeting_list(limit: int = 20):
             "has_summary": os.path.exists(summary_path),
             "has_transcript": os.path.exists(transcript_path),
             "has_original": os.path.exists(os.path.join(directory, "summary.original.md")),
+            "kind": read_meta(directory).get("kind") or "",
             "modified": os.path.getmtime(directory),
         })
     return {"meetings": entries}
@@ -1152,6 +1159,88 @@ def _meeting_documents(directory: str) -> Optional[str]:
             with open(path, encoding="utf-8") as handle:
                 parts.append(f"=== {label} ===\n{handle.read().strip()}")
     return "\n\n".join(parts) if parts else None
+
+
+class MeetingFolderRequest(BaseModel):
+    directory: str
+
+
+def _meeting_dir(directory: str) -> Optional[str]:
+    """Resolve a meeting folder, refusing anything outside the meetings base."""
+    base = os.path.realpath(recorder.base_dir)
+    target = os.path.realpath(directory)
+    if not (target == base or target.startswith(base + os.sep)):
+        return None
+    return target if os.path.isdir(target) else None
+
+
+@app.post("/meeting/open")
+def meeting_open(req: MeetingFolderRequest):
+    """Reveal a meeting folder in Finder."""
+    target = _meeting_dir(req.directory)
+    if target is None:
+        return {"ok": False, "error": "không mở được thư mục này"}
+    try:
+        subprocess.run(["open", target], check=False)
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "directory": target}
+
+
+def _known_kind(directory: str, documents: str) -> str:
+    """This meeting's kind, working it out once if it was never recorded.
+
+    Meetings from before kinds existed have no meta.json, and re-running the
+    whole pipeline over them would be absurd. Classifying costs one short call,
+    so it happens here — when the user actually asks for the handoff — and the
+    answer is kept.
+    """
+    meta = read_meta(directory)
+    if meta.get("kind"):
+        return meta["kind"]
+
+    kind = meeting_kinds.classify(_get_active_provider(), documents)
+    write_meta(directory, dict(meta, kind=kind))
+    return kind
+
+
+def _handoff_text(directory: str) -> Optional[str]:
+    """The whole meeting as one block, ready to paste into a coding agent.
+
+    The task line comes first and depends on the kind: a feedback meeting is a
+    work order, and saying so up front is what turns a summary into something
+    the agent acts on rather than merely reads.
+    """
+    documents = _meeting_documents(directory)
+    if documents is None:
+        return None
+    target = os.path.realpath(directory)
+    kind = _known_kind(target, documents)
+    return (
+        meeting_kinds.handoff_task(kind) + "\n\n"
+        + context_store.summary_hint(context_store.load())
+        + f"=== CUỘC HỌP: {os.path.basename(target)} ===\n\n"
+        + documents
+    )
+
+
+@app.post("/meeting/handoff")
+def meeting_handoff(req: MeetingFolderRequest):
+    """The paste-into-Claude-Code text, and a copy of it on the clipboard."""
+    text = _handoff_text(req.directory)
+    if text is None:
+        return {"ok": False, "error": "không đọc được cuộc họp này"}
+
+    copied = False
+    try:
+        # Server and browser are the same machine here, so pbcopy reaches the
+        # clipboard the user is actually about to paste from.
+        result = subprocess.run(["pbcopy"], input=text, text=True, timeout=10)
+        copied = result.returncode == 0
+    except (OSError, subprocess.SubprocessError) as exc:
+        logging.info("clipboard unavailable: %s", exc)
+
+    return {"ok": True, "copied": copied, "text": text, "chars": len(text)}
 
 
 @app.post("/meeting/chat/stream")
