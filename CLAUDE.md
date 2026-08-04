@@ -316,26 +316,32 @@ icon, an `Info.plist` and a launcher that runs `desktop/launcher.py` out of
 `./venv`, so it stays a few hundred KB and always runs the current checkout.
 Moving the project directory means rebuilding. Requires `pywebview`.
 
-The app lives in the **menu bar**. Closing the window hides it and leaves capture
-running; quitting is a menu item. Tying the servers to the window meant automatic
-recording only ran while someone kept a window open, which is the one thing it
-exists to remove. If the menu bar fails to appear, `desktop/launcher.py` puts the
-icon back in the Dock and restores the old close-to-quit behaviour rather than
-stranding a windowless app.
+The app puts a status item in the **menu bar** — state, record now, the
+auto-record toggle, the folder of a finished meeting, and Quit.
+
+**Closing the window quits.** It used to hide the window and leave capture
+running, on the reasoning that automatic recording is worthless if it only runs
+while someone keeps a window open. That reasoning is sound and the behaviour was
+still wrong: nothing on screen said the app was still alive, so an app that
+ignored its own close button read as broken, and it was reported as a bug twice.
+The cost is now explicit — capture runs only while the app is open, so the app
+has to be left running overnight for the next morning's meeting to be recorded.
+`atexit` runs `shutdown()`, so the API and UI children go with it.
 
 `LSUIElement` in the plist does *not* keep it out of the Dock: pywebview runs
 `app.setActivationPolicy_(0)` at import, so there is a Dock icon too. It is
 labelled "Audio2Text" thanks to `_adopt_bundle_identity()`.
 
-**Quitting has to be answered separately from closing a window.** pywebview's
-`applicationShouldTerminate_` asks every window whether it may close, and our
-`closing` handler says no — that is exactly what keeps capture alive when the
-window is closed. The same answer also refused Dock > Quit and Cmd+Q, so the app
-could not be quit at all. `MenuController` therefore takes over as the
-`NSApplication` delegate and answers termination itself. It also has to
-reimplement `applicationSupportsSecureRestorableState_`, which pywebview's
-delegate provided. Verified by sending the same Apple event the Dock sends:
-all three processes gone in 3s.
+**`MenuController` is the `NSApplication` delegate, and answers termination
+itself.** This was first needed because pywebview's `applicationShouldTerminate_`
+asks every window whether it may close, and the old `closing` handler said no —
+which refused Dock > Quit and Cmd+Q as well, leaving no way to quit at all. That
+handler is gone now, so pywebview's own answer would work; the override stays
+because it runs `shutdown()` on the way out, and an orphaned uvicorn holding a
+port is a worse failure than a redundant delegate. It also has to reimplement
+`applicationSupportsSecureRestorableState_`, which pywebview's delegate provided.
+Verified by sending the same Apple event the Dock sends: all three processes gone
+in 3s.
 
 Two things about `desktop/menubar.py` that cost time:
 

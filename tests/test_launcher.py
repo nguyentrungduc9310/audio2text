@@ -1,4 +1,5 @@
 import importlib.util
+import inspect
 import os
 
 import pytest
@@ -61,25 +62,28 @@ class TestToolPath:
 
 
 class TestWindowCloseBehaviour:
-    """Closing the window must not stop automatic capture.
+    """Closing the window quits, and the children have to go too.
 
-    Tying the servers to the window meant capture only ran while someone kept a
-    window open, which is the one thing the feature exists to remove.
+    It used to hide the window and leave capture running, which read as an app
+    ignoring its own close button. Now the close is left alone — so the only
+    thing worth asserting is that nothing cancels it, and that whatever ends the
+    process still stops the servers.
     """
 
-    def test_the_window_only_hides_once_the_menu_bar_is_up(self, launcher):
-        launcher._menu_bar["installed"] = True
-        try:
-            assert launcher.should_hide_on_close() is True
-        finally:
-            launcher._menu_bar["installed"] = False
+    def test_nothing_intercepts_the_close(self, launcher):
+        # A `closing` handler returning True cancels the close. One did, and it
+        # also blocked Dock > Quit and Cmd+Q, because pywebview answers
+        # applicationShouldTerminate: by asking every window the same question.
+        source = inspect.getsource(launcher)
 
-    def test_without_a_menu_bar_the_window_closes_for_real(self, launcher):
-        # A hidden window with no menu bar and no Dock icon would strand the
-        # app: no way to reach it, no way to quit it.
-        launcher._menu_bar["installed"] = False
+        assert "events.closing" not in source
 
-        assert launcher.should_hide_on_close() is False
+    def test_exiting_stops_the_servers(self, launcher):
+        # The window close path just returns from main(), so the children are
+        # only cleaned up because shutdown() is registered with atexit.
+        source = inspect.getsource(launcher)
+
+        assert "atexit.register(shutdown)" in source
 
     def test_the_claude_cli_directory_is_on_the_child_path(self, launcher):
         # Launched from Finder the PATH is /usr/bin:/bin:/usr/sbin:/sbin, and the
