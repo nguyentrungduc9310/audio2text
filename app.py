@@ -4,6 +4,8 @@ import json
 import time
 import os
 
+from core.meeting_pipeline import display_name
+
 API_URL = os.environ.get("API_URL", "http://127.0.0.1:8000")
 
 st.set_page_config(
@@ -127,6 +129,12 @@ MEETING_KINDS = {
 MEETING_KIND_TAGS = {
     "feedback": " · 🐞 feedback",
     "spec": " · 📐 spec",
+}
+
+MEETING_KIND_ICONS = {
+    "feedback": "🐞",
+    "spec": "📐",
+    "general": "📄",
 }
 
 TARGET_LANGUAGES = {
@@ -800,71 +808,111 @@ with tab_meeting:
 # Ask about a meeting
 # ----------------------------
 
-with tab_ask:
-    st.subheader("Hỏi sâu về một cuộc họp")
-
-    _askable = [
+def _askable_meetings():
+    return [
         m for m in _meeting_get("/meeting/list", limit=30).get("meetings", [])
         if m["has_transcript"]
     ]
 
+
+# The picker refreshes on its own. A dropdown filled once at page load never
+# grew, so the meeting that had just finished could not be chosen at all — and
+# the name it showed was the raw folder name, which is built to be typed at a
+# shell rather than read in a list.
+@st.fragment(run_every=10)
+def _render_meeting_picker():
+    meetings = _askable_meetings()
+    st.caption(f"{len(meetings)} cuộc họp")
+
+    with st.container(height=430):
+        for meeting in meetings:
+            chosen = meeting["directory"] == st.session_state.get("ask_dir")
+            label = MEETING_KIND_ICONS.get(meeting.get("kind"), "📄") + " " + \
+                display_name(meeting["name"])
+            if st.button(label, key=f"pick_{meeting['name']}",
+                         use_container_width=True,
+                         type="primary" if chosen else "secondary"):
+                st.session_state["ask_dir"] = meeting["directory"]
+                # The chat lives outside this fragment, so the whole page has to
+                # redraw for the answer pane to follow the selection.
+                st.rerun(scope="app")
+
+
+def _render_chat(chosen, directory, history_key):
+    col_a, col_b = st.columns([4, 1])
+    with col_a:
+        st.caption(f"Đang hỏi về: {chosen['name']}")
+    with col_b:
+        if st.button("Xoá hội thoại", use_container_width=True):
+            st.session_state[history_key] = []
+            st.rerun()
+
+    for turn in st.session_state[history_key]:
+        with st.chat_message(turn["role"]):
+            st.markdown(turn["content"])
+
+    question = st.chat_input("Hỏi bất cứ điều gì về cuộc họp này…")
+    if question:
+        st.session_state[history_key].append({"role": "user", "content": question})
+        with st.chat_message("user"):
+            st.markdown(question)
+
+        with st.chat_message("assistant"):
+            placeholder = st.empty()
+            answer = ""
+            try:
+                events = _stream_ndjson(f"{API_URL}/meeting/chat/stream", {
+                    "directory": directory,
+                    "question": question,
+                    # Enough to follow up on, without resending the whole
+                    # conversation alongside the whole transcript.
+                    "history": st.session_state[history_key][-7:-1],
+                    "preferred_provider": provider_choice,
+                })
+                for event in events:
+                    if event.get("type") == "token":
+                        answer += event.get("text", "")
+                        placeholder.markdown(answer + "▌")
+                    elif event.get("type") == "complete":
+                        answer = event.get("text") or answer
+                    elif event.get("type") == "error":
+                        st.error(event.get("message", "lỗi không rõ"))
+            except Exception as e:
+                st.error(str(e))
+
+            placeholder.markdown(answer or "_(không có trả lời)_")
+
+        if answer:
+            st.session_state[history_key].append(
+                {"role": "assistant", "content": answer}
+            )
+
+
+with tab_ask:
+    st.subheader("Hỏi sâu về một cuộc họp")
+
+    _askable = _askable_meetings()
+
     if not _askable:
         st.caption("Chưa có cuộc họp nào có biên bản để hỏi.")
     else:
-        chosen = st.selectbox(
-            "Cuộc họp", _askable, format_func=lambda m: m["name"], key="ask_meeting",
-        )
-        directory = chosen["directory"]
-        history_key = f"chat_{directory}"
-        st.session_state.setdefault(history_key, [])
+        # Default to the newest, and recover if the chosen folder was renamed
+        # by the pipeline or deleted between reruns.
+        _known = {m["directory"]: m for m in _askable}
+        if st.session_state.get("ask_dir") not in _known:
+            st.session_state["ask_dir"] = _askable[0]["directory"]
 
-        col_a, col_b = st.columns([4, 1])
-        with col_a:
-            st.caption(f"Đang hỏi về: {chosen['name']}")
-        with col_b:
-            if st.button("Xoá hội thoại", use_container_width=True):
-                st.session_state[history_key] = []
-                st.rerun()
+        _chosen = _known[st.session_state["ask_dir"]]
+        _history_key = f"chat_{_chosen['directory']}"
+        st.session_state.setdefault(_history_key, [])
 
-        for turn in st.session_state[history_key]:
-            with st.chat_message(turn["role"]):
-                st.markdown(turn["content"])
+        col_chat, col_list = st.columns([3, 1], gap="medium")
 
-        question = st.chat_input("Hỏi bất cứ điều gì về cuộc họp này…")
-        if question:
-            st.session_state[history_key].append({"role": "user", "content": question})
-            with st.chat_message("user"):
-                st.markdown(question)
+        with col_list:
+            _render_meeting_picker()
 
-            with st.chat_message("assistant"):
-                placeholder = st.empty()
-                answer = ""
-                try:
-                    events = _stream_ndjson(f"{API_URL}/meeting/chat/stream", {
-                        "directory": directory,
-                        "question": question,
-                        # Enough to follow up on, without resending the whole
-                        # conversation alongside the whole transcript.
-                        "history": st.session_state[history_key][-7:-1],
-                        "preferred_provider": provider_choice,
-                    })
-                    for event in events:
-                        if event.get("type") == "token":
-                            answer += event.get("text", "")
-                            placeholder.markdown(answer + "▌")
-                        elif event.get("type") == "complete":
-                            answer = event.get("text") or answer
-                        elif event.get("type") == "error":
-                            st.error(event.get("message", "lỗi không rõ"))
-                except Exception as e:
-                    st.error(str(e))
-
-                placeholder.markdown(answer or "_(không có trả lời)_")
-
-            if answer:
-                st.session_state[history_key].append(
-                    {"role": "assistant", "content": answer}
-                )
+        with col_chat:
+            _render_chat(_chosen, _chosen["directory"], _history_key)
 
 
 # ----------------------------

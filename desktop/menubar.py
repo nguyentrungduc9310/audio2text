@@ -233,6 +233,16 @@ def install(api: Api, window, app_path: str, on_quit):
 
             self.item.setMenu_(self.menu)
 
+            # Own the application delegate, so quitting actually quits.
+            #
+            # pywebview answers applicationShouldTerminate: by asking every
+            # window whether it may close, and ours says no — that is what keeps
+            # capture running when the window is closed. The same answer was
+            # also refusing Dock > Quit and Cmd+Q, leaving no way to quit at
+            # all. Closing a window and quitting the app are different
+            # questions, so they get different answers.
+            NSApplication.sharedApplication().setDelegate_(self)
+
             # Prime this from whatever the server already finished, so a restart
             # does not announce yesterday's meeting as new.
             self.openedDirectory = (self.api.status().get("last") or {}).get("directory")
@@ -321,6 +331,19 @@ def install(api: Api, window, app_path: str, on_quit):
 
         def quitApp_(self, _sender):
             self.on_quit()
+
+        # -- application delegate
+
+        def applicationShouldTerminate_(self, _app):
+            # Reached by Dock > Quit and Cmd+Q. on_quit stops the servers and
+            # exits, so this never returns.
+            self.on_quit()
+            return True
+
+        def applicationSupportsSecureRestorableState_(self, _app):
+            # pywebview's delegate answered this; ours has to as well, or macOS
+            # logs a warning on every launch.
+            return True
 
     controller = MenuController.alloc().init()
     return controller.setUp_({

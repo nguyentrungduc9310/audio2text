@@ -2,6 +2,7 @@ import os
 
 from core.meeting_pipeline import (
     cleanup_tracks,
+    display_name,
     process_meeting,
     read_meta,
     rename_meeting,
@@ -460,6 +461,39 @@ class TestSlugify:
 
     def test_a_title_with_nothing_usable_yields_an_empty_slug(self):
         assert slugify("日本語のみ") == ""
+
+
+class TestDisplayName:
+    """Folder names are built to be typed at a shell. A picker needs to read."""
+
+    def test_the_timestamp_becomes_a_time(self):
+        assert display_name("2026-08-03-0909") == "03/08 09:09"
+
+    def test_the_slug_becomes_words_again(self):
+        label = display_name("2026-08-03-0909-chinh-sua-giao-dien")
+
+        assert label == "03/08 09:09 · chinh sua giao dien"
+
+    def test_a_long_name_is_cut_at_a_word(self):
+        label = display_name("2026-08-03-0909-" + "-".join(["chinhsua"] * 12), width=20)
+
+        assert label.endswith("…")
+        assert "chinhsua chinhsua" in label
+        assert len(label) < 40
+
+    def test_something_that_is_not_a_meeting_folder_is_left_alone(self):
+        # Better an odd label than a crash in the middle of the picker.
+        assert display_name("ghi-chu-linh-tinh") == "ghi-chu-linh-tinh"
+        assert display_name("") == ""
+        assert display_name(None) == ""
+
+    def test_a_real_folder_name_round_trips(self):
+        folder = "2026-08-03-0909-chinh-sua-giao-dien-man-hinh-nhap-lieu-va-dinh-kem-file"
+
+        label = display_name(folder)
+
+        assert label.startswith("03/08 09:09 · ")
+        assert "-" not in label.split("· ", 1)[1]
 
 
 class TestRename:
