@@ -248,6 +248,15 @@ Three things keep that honest:
 Only `claude-cli` does any of this. Ollama and the API providers still get the
 whole meeting plus the last six turns, via `_chat_prompt`.
 
+The picker beside the chat is a list, not a dropdown, and it lives in its own
+`run_every=10` fragment. A `selectbox` filled once at page load never grew, so
+the meeting that had just finished could not be chosen at all. Selecting from
+inside a fragment needs `st.rerun(scope="app")` — the default fragment scope
+redraws the list and leaves the answer pane showing the previous meeting.
+`display_name()` turns `2026-08-03-0909-chinh-sua-giao-dien` into
+`03/08 09:09 · chinh sua giao dien`: folder names are built to be typed at a
+shell, which is not the same as being read in a list.
+
 ### Meeting kinds, and the shape of a summary
 
 One format does not fit every meeting. Topics-decisions-action-items reads well
@@ -307,12 +316,26 @@ icon, an `Info.plist` and a launcher that runs `desktop/launcher.py` out of
 `./venv`, so it stays a few hundred KB and always runs the current checkout.
 Moving the project directory means rebuilding. Requires `pywebview`.
 
-The app lives in the **menu bar**, not the Dock (`LSUIElement`). Closing the
-window hides it and leaves capture running; quitting is a menu item. Tying the
-servers to the window meant automatic recording only ran while someone kept a
-window open, which is the one thing it exists to remove. If the menu bar fails to
-appear, `desktop/launcher.py` puts the icon back in the Dock and restores the old
-close-to-quit behaviour rather than stranding a windowless app.
+The app lives in the **menu bar**. Closing the window hides it and leaves capture
+running; quitting is a menu item. Tying the servers to the window meant automatic
+recording only ran while someone kept a window open, which is the one thing it
+exists to remove. If the menu bar fails to appear, `desktop/launcher.py` puts the
+icon back in the Dock and restores the old close-to-quit behaviour rather than
+stranding a windowless app.
+
+`LSUIElement` in the plist does *not* keep it out of the Dock: pywebview runs
+`app.setActivationPolicy_(0)` at import, so there is a Dock icon too. It is
+labelled "Audio2Text" thanks to `_adopt_bundle_identity()`.
+
+**Quitting has to be answered separately from closing a window.** pywebview's
+`applicationShouldTerminate_` asks every window whether it may close, and our
+`closing` handler says no — that is exactly what keeps capture alive when the
+window is closed. The same answer also refused Dock > Quit and Cmd+Q, so the app
+could not be quit at all. `MenuController` therefore takes over as the
+`NSApplication` delegate and answers termination itself. It also has to
+reimplement `applicationSupportsSecureRestorableState_`, which pywebview's
+delegate provided. Verified by sending the same Apple event the Dock sends:
+all three processes gone in 3s.
 
 Two things about `desktop/menubar.py` that cost time:
 

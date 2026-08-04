@@ -117,6 +117,32 @@ def slugify(title: str) -> str:
     return text[:MAX_SLUG_LENGTH].strip("-")
 
 
+FOLDER_NAME = re.compile(r"^(\d{4})-(\d{2})-(\d{2})-(\d{2})(\d{2})(?:-(.*))?$")
+
+
+def display_name(folder: str, width: int = 42) -> str:
+    """A folder name as something to read in a list.
+
+    `2026-08-03-0909-chinh-sua-giao-dien-man-hinh` is fine to type at a shell
+    and unreadable in a picker, so the timestamp becomes a time and the slug
+    becomes words again. Anything that does not look like a meeting folder is
+    returned untouched — better an odd label than a crash.
+    """
+    match = FOLDER_NAME.match(folder or "")
+    if not match:
+        return folder or ""
+
+    _, month, day, hour, minute, slug = match.groups()
+    when = f"{day}/{month} {hour}:{minute}"
+    if not slug:
+        return when
+
+    words = slug.replace("-", " ").strip()
+    if len(words) > width:
+        words = words[:width].rsplit(" ", 1)[0] + "…"
+    return f"{when} · {words}"
+
+
 def rename_meeting(directory: str, slug: str) -> str:
     """Append a slug to the folder name. Returns the path actually in use."""
     if not slug:
