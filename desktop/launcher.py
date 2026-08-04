@@ -75,15 +75,6 @@ def _with_tool_path(env):
     return env
 
 
-def should_hide_on_close():
-    """Whether closing the window should hide it and leave capture running.
-
-    Only true once the menu bar is up. Hiding without one would leave a running
-    app with no window, no Dock icon and no way to quit it.
-    """
-    return bool(_menu_bar["installed"])
-
-
 def _free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -269,22 +260,14 @@ def main():
         min_size=(1024, 700),
     )
 
-    # Closing the window used to stop the servers, which meant automatic capture
-    # only ran while someone kept a window open — the one thing the feature is
-    # supposed to remove. Hide it instead and let the menu bar bring it back.
-    # Returning True cancels the close; see BrowserView.should_close.
+    # Closing the window quits, which is what every other app does and what was
+    # asked for. It did hide the window instead, so that automatic capture kept
+    # running with nothing on screen — but nothing said so, and an app that
+    # ignores its own close button reads as broken. The cost is real and worth
+    # stating: capture only runs while the app is open, so it has to be left
+    # running for a meeting the next morning to be recorded.
     #
-    # Only when there is a menu bar to reopen it from: without one, a hidden
-    # window would leave no way to reach the app or quit it, so fall back to the
-    # old behaviour of closing for real.
-    def _hide_instead_of_closing():
-        if not should_hide_on_close():
-            return False
-        window.hide()
-        return True
-
-    window.events.closing += _hide_instead_of_closing
-
+    # atexit runs shutdown(), so the API and UI children go with it.
     _adopt_bundle_identity()
 
     webview.start(_start_menu_bar, (api_port, window), private_mode=False)
@@ -317,8 +300,9 @@ def _start_menu_bar(api_port, window):
             print(f"menu bar unavailable: {exc}", file=sys.stderr)
 
         if not _menu_bar["installed"]:
-            # No menu bar means no way to reach a background app, so put the
-            # icon back in the Dock and let closing the window quit as before.
+            # Without a menu bar the Dock icon is the only handle on the app —
+            # for the status, the auto-record toggle and Quit. pywebview already
+            # asks for a Dock icon, so this is belt and braces.
             try:
                 from AppKit import NSApplication, NSApplicationActivationPolicyRegular
                 NSApplication.sharedApplication().setActivationPolicy_(
