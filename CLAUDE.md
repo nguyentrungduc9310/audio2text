@@ -370,12 +370,37 @@ Every line of the cleaned text ends with a full stop, not just headings. The
 chunker packs short lines together with a space, so `**【Báo cáo Sales】**` was
 being read straight into the bullet beneath it.
 
-**The player is rendered outside the meeting-list fragment.** That list is
-`@st.fragment(run_every=5)`; an `st.audio` inside it is rebuilt every five
-seconds and playback dies a few seconds in. The button sets session state and
-calls `st.rerun(scope="app")` — the same scope the meeting picker needs, for the
-same reason. Progress has its own `run_every=2` fragment that reruns the app and
-disappears once the audio exists.
+**The whole strip is one `run_every=2` fragment, and it must never call
+`st.rerun(scope="app")`.** The first design split it in two — a polling fragment
+for the bar, the player drawn by the main script, with the fragment calling
+`st.rerun(scope="app")` to hand over. It froze on the first real use: the bar sat
+at "0/?" forever while the API had long since finished.
+
+`ScriptRequests.request_rerun` coalesces a pending rerun with the next one to
+arrive, and an app-scoped rerun is expressed as an *empty* `fragment_id_queue`:
+
+```python
+if new_data.fragment_id:
+    fragment_id_queue = [*self._rerun_data.fragment_id_queue]
+    if new_data.fragment_id not in fragment_id_queue:
+        fragment_id_queue.append(new_data.fragment_id)
+```
+
+So the next auto-rerun tick appends its own id to that empty queue and the
+full-app rerun becomes a fragment-only rerun. This tab has two other timers
+(`meeting_panel` at 3s, `meeting_list_panel` at 5s), so the window is never
+missed. The main script never ran again, the player was never drawn, and the
+progress fragment stopped with the last bar left on screen.
+
+The meeting picker in the Ask tab gets away with the same call because a *click*
+triggers it: the rerun is requested and consumed immediately, with no auto-tick
+in between. An automatic tick competes continuously and loses.
+
+So the fragment now polls, and draws either the bar or `st.audio` itself. It
+also picks up a newly chosen meeting from `st.session_state` on its own, which
+means nothing has to reach the main script at all. `st.audio` re-renders every
+two seconds with byte-identical data, so Streamlit hands the browser the same
+media URL and leaves the playing element alone.
 
 ### macOS app bundle
 

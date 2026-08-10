@@ -664,39 +664,27 @@ def _clear_tts_state():
         st.session_state.pop(key, None)
 
 
-# Its own fragment so the bar can tick without redrawing the page — and so that
-# when synthesis finishes, the player below is drawn by the outer script rather
-# than inside a fragment that keeps refreshing.
+# One fragment draws the whole strip: the bar while synthesis runs, the player
+# when it is done. It must never call st.rerun(scope="app").
+#
+# That was the first design and it froze the page. meeting_panel (3s) and
+# meeting_list_panel (5s) are also auto-rerunning, and Streamlit coalesces a
+# pending full-app rerun into a fragment-only one the moment either of them
+# ticks — ScriptRequests.request_rerun appends the incoming fragment id to the
+# queue, and an empty queue is exactly what "rerun the whole app" looks like.
+# The full run never happened, the player was never drawn, and this fragment
+# stopped with the bar frozen at "0/?".
+#
+# Polling here also means the strip notices a new tts_dir on its own, so nothing
+# else has to reach the main script either.
 @st.fragment(run_every=2)
-def _tts_progress():
-    directory = st.session_state.get("tts_dir")
-    if not directory:
-        return
-    state = _meeting_get("/meeting/tts/status", directory=directory)
-    if state.get("state") in ("ready", "error"):
-        st.rerun(scope="app")
-        return
-    done, total = int(state.get("done") or 0), int(state.get("total") or 0)
-    elapsed = int(state.get("elapsed") or 0)
-    st.progress(
-        done / total if total else 0.0,
-        text=f"Đang tạo giọng đọc… {done}/{total or '?'} đoạn "
-             f"· {elapsed // 60:d}:{elapsed % 60:02d}",
-    )
-
-
 def _render_tts_player():
-    """The read-aloud strip: start the job, show progress, then the player.
-
-    Lives outside the meeting-list fragment on purpose. Inside it, the
-    run_every=5 refresh rebuilds the audio element every five seconds and
-    playback dies a few seconds in.
-    """
     directory = st.session_state.get("tts_dir")
     if not directory:
         return
 
     name = display_name(st.session_state.get("tts_name", ""))
+
     if not st.session_state.get("tts_started"):
         st.session_state["tts_started"] = True
         result = _meeting_post("/meeting/tts", {
@@ -706,38 +694,43 @@ def _render_tts_player():
             st.session_state["tts_error"] = result.get(
                 "error", "không tạo được giọng đọc")
 
-    error = st.session_state.get("tts_error")
-    if error:
-        st.warning(f"🔊 {name}: {error}")
-        if st.button("Đóng", key="tts_dismiss"):
-            _clear_tts_state()
-            st.rerun(scope="app")
-        return
-
-    status = _meeting_get("/meeting/tts/status", directory=directory)
-    state = status.get("state")
-    if state == "error":
-        st.session_state["tts_error"] = status.get("error",
-                                                   "không tạo được giọng đọc")
-        st.rerun(scope="app")
-    elif state == "running":
-        _tts_progress()
-    elif state == "ready":
-        st.caption(f"🔊 {name}")
-        audio = _tts_audio(directory)
-        if audio:
-            st.audio(audio, format="audio/mp4")
+    if not st.session_state.get("tts_error"):
+        status = _meeting_get("/meeting/tts/status", directory=directory)
+        state = status.get("state")
+        if state == "error":
+            st.session_state["tts_error"] = status.get(
+                "error", "không tạo được giọng đọc")
+        elif state == "ready":
+            st.caption(f"🔊 {name}")
+            # Identical bytes every tick, so Streamlit hands the browser the
+            # same media URL and the element playing the audio is left alone.
+            audio = _tts_audio(directory)
+            if audio:
+                st.audio(audio, format="audio/mp4")
+            else:
+                st.caption("Không tải được file âm thanh.")
+        elif state == "running":
+            done, total = int(status.get("done") or 0), int(status.get("total") or 0)
+            elapsed = int(status.get("elapsed") or 0)
+            st.progress(
+                done / total if total else 0.0,
+                text=f"Đang tạo giọng đọc… {done}/{total or '?'} đoạn "
+                     f"· {elapsed // 60:d}:{elapsed % 60:02d}",
+            )
         else:
-            st.caption("Không tải được file âm thanh.")
-        if st.button("Đóng", key="tts_close"):
-            _clear_tts_state()
-            st.rerun(scope="app")
-    else:
-        # The server forgot this job — it was restarted, or another meeting took
-        # the single slot. Asking again is idempotent: it answers "ready" from
-        # the cache or starts over.
-        st.session_state["tts_started"] = False
-        st.rerun(scope="app")
+            # The server forgot the job — it restarted, or another meeting took
+            # the single slot. Asking again is idempotent: it answers "ready"
+            # from the cache or starts over.
+            st.session_state["tts_started"] = False
+            st.caption("🔊 Đang chuẩn bị…")
+
+    if st.session_state.get("tts_error"):
+        st.warning(f"🔊 {name}: {st.session_state['tts_error']}")
+
+    # A button inside a fragment reruns only the fragment, which is all this
+    # needs: with tts_dir gone the next pass draws nothing.
+    if st.button("Đóng", key="tts_close", use_container_width=False):
+        _clear_tts_state()
 
 
 def _render_meeting_list():
@@ -917,9 +910,8 @@ with tab_meeting:
         st.markdown("---")
         st.subheader("Các cuộc họp gần đây")
 
-        # Drawn here, by the outer script, rather than inside the list fragment
-        # below: a run_every=5 refresh rebuilds the audio element every five
-        # seconds, which stops playback a few seconds in.
+        # Called unconditionally, even with nothing to play: this is where the
+        # fragment gets registered, and an unregistered fragment has no timer.
         _render_tts_player()
 
         # This list has to refresh too. Rendered once at page load it showed the
