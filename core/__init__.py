@@ -32,6 +32,7 @@ from core.meeting_recorder import (
 from core.meeting_pipeline import process_meeting, read_meta, write_meta
 from core import meeting_kind
 from core import glossary_store
+from core import tts
 from core.summarizer import Summarizer
 from core.translator import Translator
 from core.text_splitter import estimate_tokens, chars_for_tokens, split_text

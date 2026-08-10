@@ -5,8 +5,21 @@ installed beside faster-whisper's 3.9 environment. This module is the 3.9 side:
 it prepares the text, drives that subprocess and caches what comes back.
 """
 
+import hashlib
+import json
+import os
 import re
-from typing import List, Optional
+import shutil
+import subprocess
+import tempfile
+from typing import Callable, List, Optional
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+VENV_PYTHON = os.path.join(_ROOT, "venv-tts", "bin", "python")
+WORKER = os.path.join(_ROOT, "tts", "worker.py")
+
+SPEECH_FILE = "summary.speech.m4a"
+SPEECH_META = "summary.speech.json"
 
 # The 10 presets that ship with VieNeu-TTS v3 Turbo, in the order the model lists
 # them. Hard-coded so that offering a voice does not cost a 2.4 GB model load
@@ -42,6 +55,10 @@ _SPOKEN_SYMBOLS = {
 }
 
 _ENDS_A_SENTENCE = (".", "!", "?", ":", "…")
+
+
+class TTSError(RuntimeError):
+    """Synthesis could not produce audio, with a reason fit to show a user."""
 
 
 def clean_for_speech(markdown: str) -> str:
@@ -89,3 +106,127 @@ def unreadable_reason(text: str) -> Optional[str]:
     if len(_CJK.findall(body)) / len(letters) > MAX_CJK_SHARE:
         return "bản tóm tắt này không phải tiếng Việt — giọng đọc chỉ đọc tiếng Việt"
     return None
+
+
+# --- the audio itself -------------------------------------------------------
+
+
+def speech_path(directory: str) -> str:
+    return os.path.join(directory, SPEECH_FILE)
+
+
+def speech_meta_path(directory: str) -> str:
+    return os.path.join(directory, SPEECH_META)
+
+
+def text_digest(text: str) -> str:
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
+def voice_available() -> Optional[str]:
+    """Why the voice cannot be used, or None when it can."""
+    if not os.path.exists(VENV_PYTHON):
+        return "chưa cài giọng đọc — chạy ./setup.sh (cần uv)"
+    if not os.path.exists(WORKER):
+        return "thiếu tts/worker.py"
+    return None
+
+
+def cached_speech(directory: str, text: str, voice: str) -> Optional[str]:
+    """The audio already made for exactly this text and voice, if any."""
+    audio, meta = speech_path(directory), speech_meta_path(directory)
+    if not (os.path.exists(audio) and os.path.exists(meta)):
+        return None
+    try:
+        with open(meta, encoding="utf-8") as handle:
+            recorded = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if recorded.get("sha256") != text_digest(text) or recorded.get("voice") != voice:
+        return None
+    return audio
+
+
+def synthesize(
+    directory: str,
+    text: str,
+    voice: str,
+    on_progress: Optional[Callable[[int, int], None]] = None,
+) -> str:
+    """Read `text` aloud into the meeting folder, returning the m4a path.
+
+    Blocks for roughly a third of the audio's own length — 2.7-3.7x realtime
+    measured on an M3 Pro — so callers run it off the request thread.
+    """
+    reason = voice_available()
+    if reason:
+        raise TTSError(reason)
+
+    spoken = clean_for_speech(text)
+    reason = unreadable_reason(spoken)
+    if reason:
+        raise TTSError(reason)
+
+    workdir = tempfile.mkdtemp(prefix="a2t-tts-")
+    try:
+        wav_file = _run_worker(workdir, spoken, voice, on_progress)
+        out = speech_path(directory)
+        _to_m4a(wav_file, out)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    with open(speech_meta_path(directory), "w", encoding="utf-8") as handle:
+        json.dump({"sha256": text_digest(text), "voice": voice,
+                   "chars": len(spoken)}, handle, ensure_ascii=False)
+    return out
+
+
+def _run_worker(workdir, spoken, voice, on_progress) -> str:
+    """Drive the 3.12 subprocess, returning the WAV it wrote."""
+    text_file = os.path.join(workdir, "text.txt")
+    wav_file = os.path.join(workdir, "speech.wav")
+    with open(text_file, "w", encoding="utf-8") as handle:
+        handle.write(spoken)
+
+    process = subprocess.Popen(
+        [VENV_PYTHON, WORKER, "--text-file", text_file,
+         "--out", wav_file, "--voice", voice],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
+    )
+    error = None
+    try:
+        for line in process.stdout:
+            try:
+                message = json.loads(line)
+            except ValueError:
+                # The HF hub prints an unauthenticated-request warning on every
+                # run. Anything that is not JSON is not ours.
+                continue
+            if message.get("error"):
+                error = message["error"]
+            elif "chunk" in message and on_progress:
+                # Chunk 0 is the model-loading line. It carries the total, which
+                # is what puts a number on screen during the eight seconds
+                # before any audio exists.
+                on_progress(int(message["chunk"]), int(message.get("of") or 0))
+        code = process.wait()
+    finally:
+        if process.poll() is None:
+            process.kill()
+
+    if error:
+        raise TTSError(error)
+    if code != 0 or not os.path.exists(wav_file):
+        raise TTSError("không tạo được giọng đọc")
+    return wav_file
+
+
+def _to_m4a(wav_path: str, out_path: str) -> None:
+    """48 kHz mono speech: 64 kbps AAC turns 36 MB of WAV into about 3 MB."""
+    result = subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-i", wav_path,
+         "-c:a", "aac", "-b:a", "64k", out_path],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    if result.returncode != 0 or not os.path.exists(out_path):
+        raise TTSError("ffmpeg không chuyển được sang m4a")
