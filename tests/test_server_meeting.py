@@ -455,3 +455,133 @@ class TestContextEndpoints:
             time.sleep(0.05)
 
         assert captured.get("context") == "Dự án Condition Graph"
+
+
+class TestReadAloud:
+
+    @pytest.fixture(autouse=True)
+    def idle_job(self):
+        """One job exists process-wide, so every test starts from idle."""
+        server._tts_job.update(directory=None, state="idle", done=0, total=0,
+                               error=None)
+        yield
+        server._tts_job.update(directory=None, state="idle", done=0, total=0,
+                               error=None)
+
+    def _meeting(self, meetings_dir, name, summary="Xin chào."):
+        folder = meetings_dir / name
+        folder.mkdir()
+        if summary is not None:
+            (folder / "summary.md").write_text(summary, encoding="utf-8")
+        return folder
+
+    def test_it_refuses_a_folder_outside_the_meetings_base(self, meetings_dir):
+        result = server.meeting_tts(server.MeetingTTSRequest(directory="/etc"))
+
+        assert result["ok"] is False
+
+    def test_a_missing_summary_is_reported(self, meetings_dir):
+        folder = self._meeting(meetings_dir, "2026-08-10-0802", summary=None)
+
+        result = server.meeting_tts(server.MeetingTTSRequest(directory=str(folder)))
+
+        assert result["ok"] is False and "summary" in result["error"]
+
+    def test_a_cached_file_is_ready_without_synthesising(self, meetings_dir,
+                                                        monkeypatch):
+        folder = self._meeting(meetings_dir, "2026-08-10-0801")
+        monkeypatch.setattr(server.tts, "cached_speech", lambda *a: "x.m4a")
+        monkeypatch.setattr(server.threading, "Thread", _no_thread)
+
+        result = server.meeting_tts(server.MeetingTTSRequest(directory=str(folder)))
+
+        assert result["state"] == "ready"
+
+    def test_a_missing_voice_is_reported_rather_than_started(self, meetings_dir,
+                                                             monkeypatch):
+        folder = self._meeting(meetings_dir, "2026-08-10-0804")
+        monkeypatch.setattr(server.tts, "cached_speech", lambda *a: None)
+        monkeypatch.setattr(server.tts, "voice_available",
+                            lambda: "chưa cài giọng đọc")
+        monkeypatch.setattr(server.threading, "Thread", _no_thread)
+
+        result = server.meeting_tts(server.MeetingTTSRequest(directory=str(folder)))
+
+        assert result["ok"] is False and "chưa cài" in result["error"]
+
+    def test_a_second_meeting_is_refused_while_one_is_running(self, meetings_dir,
+                                                              monkeypatch):
+        # Two models at once would be 4.8 GB.
+        first = self._meeting(meetings_dir, "2026-08-10-0805")
+        second = self._meeting(meetings_dir, "2026-08-10-0806")
+        monkeypatch.setattr(server.tts, "cached_speech", lambda *a: None)
+        monkeypatch.setattr(server.tts, "voice_available", lambda: None)
+        monkeypatch.setattr(server.threading, "Thread", _no_thread)
+
+        server.meeting_tts(server.MeetingTTSRequest(directory=str(first)))
+        result = server.meeting_tts(server.MeetingTTSRequest(directory=str(second)))
+
+        assert result["ok"] is False and "đang đọc" in result["error"]
+
+    def test_asking_twice_for_the_same_meeting_does_not_start_twice(
+            self, meetings_dir, monkeypatch):
+        folder = self._meeting(meetings_dir, "2026-08-10-0807")
+        started = []
+        monkeypatch.setattr(server.tts, "cached_speech", lambda *a: None)
+        monkeypatch.setattr(server.tts, "voice_available", lambda: None)
+        monkeypatch.setattr(server.threading, "Thread",
+                            lambda **kw: started.append(kw) or _Noop())
+
+        server.meeting_tts(server.MeetingTTSRequest(directory=str(folder)))
+        result = server.meeting_tts(server.MeetingTTSRequest(directory=str(folder)))
+
+        assert result["state"] == "running" and len(started) == 1
+
+    def test_status_of_an_untouched_meeting_is_idle(self, meetings_dir):
+        folder = self._meeting(meetings_dir, "2026-08-10-0803")
+
+        assert server.meeting_tts_status(str(folder))["state"] == "idle"
+
+    def test_status_reports_progress_of_the_running_job(self, meetings_dir):
+        folder = self._meeting(meetings_dir, "2026-08-10-0808")
+        server._tts_job.update(directory=str(folder), state="running", done=3,
+                               total=20)
+
+        state = server.meeting_tts_status(str(folder))
+
+        assert (state["state"], state["done"], state["total"]) == ("running", 3, 20)
+
+    def test_a_failure_reaches_the_status_endpoint(self, meetings_dir,
+                                                  monkeypatch):
+        folder = self._meeting(meetings_dir, "2026-08-10-0809")
+        server._tts_job.update(directory=str(folder), state="running")
+        monkeypatch.setattr(server.tts, "synthesize",
+                            _raise(RuntimeError("model hỏng")))
+
+        server._run_tts(str(folder), "Xin chào.", "Ngọc Lan")
+
+        state = server.meeting_tts_status(str(folder))
+        assert state["state"] == "error" and "model hỏng" in state["error"]
+
+    def test_audio_is_refused_for_a_folder_outside_the_base(self, meetings_dir):
+        assert server.meeting_tts_audio("/etc").get("error")
+
+    def test_audio_reports_that_nothing_has_been_read_yet(self, meetings_dir):
+        folder = self._meeting(meetings_dir, "2026-08-10-0810")
+
+        assert "chưa có" in server.meeting_tts_audio(str(folder))["error"]
+
+
+class _Noop:
+    def start(self):
+        pass
+
+
+def _no_thread(**kwargs):
+    return _Noop()
+
+
+def _raise(exc):
+    def _boom(*args, **kwargs):
+        raise exc
+    return _boom

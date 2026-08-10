@@ -1,5 +1,5 @@
 from fastapi import FastAPI, UploadFile, File, BackgroundTasks
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 from typing import List, Optional, Dict
 import os
@@ -28,6 +28,7 @@ from core.meeting_pipeline import process_meeting, read_meta, write_meta
 from core import meeting_kind as meeting_kinds
 from core import glossary_store
 from core import context_store
+from core import tts
 
 app = FastAPI()
 
@@ -1241,6 +1242,109 @@ def meeting_handoff(req: MeetingFolderRequest):
         logging.info("clipboard unavailable: %s", exc)
 
     return {"ok": True, "copied": copied, "text": text, "chars": len(text)}
+
+
+# --- reading a summary aloud ------------------------------------------------
+
+# Synthesis holds a 2.4 GB model while it runs, so exactly one job exists at a
+# time. A request for a different meeting is refused rather than queued: the
+# user is standing in front of the page waiting for it.
+_tts_job: Dict[str, object] = {"directory": None, "state": "idle",
+                               "done": 0, "total": 0, "error": None}
+_tts_lock = threading.Lock()
+
+
+class MeetingTTSRequest(BaseModel):
+    directory: str
+    voice: Optional[str] = None
+
+
+def _summary_text(directory: str) -> Optional[str]:
+    path = os.path.join(directory, "summary.md")
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as handle:
+        return handle.read()
+
+
+def _run_tts(directory: str, text: str, voice: str) -> None:
+    def progress(done, total):
+        with _tts_lock:
+            if _tts_job["directory"] == directory:
+                _tts_job.update(done=done, total=total)
+
+    try:
+        tts.synthesize(directory, text, voice, on_progress=progress)
+    except Exception as exc:
+        logging.info("tts failed for %s: %s", directory, exc)
+        with _tts_lock:
+            if _tts_job["directory"] == directory:
+                _tts_job.update(state="error", error=str(exc))
+        return
+    with _tts_lock:
+        if _tts_job["directory"] == directory:
+            _tts_job.update(state="ready", error=None)
+
+
+@app.post("/meeting/tts")
+def meeting_tts(req: MeetingTTSRequest):
+    """Start reading this meeting's summary aloud, or report it is already done."""
+    target = _meeting_dir(req.directory)
+    if target is None:
+        return {"ok": False, "error": "không mở được thư mục này"}
+
+    text = _summary_text(target)
+    if text is None:
+        return {"ok": False, "error": "chưa có summary.md để đọc"}
+
+    voice = req.voice or tts.DEFAULT_VOICE
+    if tts.cached_speech(target, text, voice):
+        with _tts_lock:
+            _tts_job.update(directory=target, state="ready", done=0, total=0,
+                            error=None)
+        return {"ok": True, "state": "ready"}
+
+    reason = tts.voice_available()
+    if reason:
+        return {"ok": False, "error": reason}
+
+    with _tts_lock:
+        if _tts_job["state"] == "running" and _tts_job["directory"] != target:
+            return {"ok": False, "error": "đang đọc một cuộc họp khác, đợi chút"}
+        if _tts_job["state"] == "running":
+            return {"ok": True, "state": "running"}
+        _tts_job.update(directory=target, state="running", done=0, total=0,
+                        error=None)
+
+    threading.Thread(target=_run_tts, args=(target, text, voice),
+                     daemon=True).start()
+    return {"ok": True, "state": "running"}
+
+
+@app.get("/meeting/tts/status")
+def meeting_tts_status(directory: str):
+    """Where the read-aloud job for this meeting stands."""
+    target = _meeting_dir(directory)
+    if target is None:
+        return {"state": "idle"}
+    with _tts_lock:
+        if _tts_job["directory"] != target:
+            return {"state": "idle"}
+        return {"state": _tts_job["state"], "done": _tts_job["done"],
+                "total": _tts_job["total"], "error": _tts_job["error"]}
+
+
+@app.get("/meeting/tts/audio")
+def meeting_tts_audio(directory: str):
+    """The finished m4a, for the browser's audio element."""
+    target = _meeting_dir(directory)
+    if target is None:
+        return {"error": "không mở được thư mục này"}
+    path = tts.speech_path(target)
+    if not os.path.exists(path):
+        return {"error": "chưa có giọng đọc"}
+    return FileResponse(path, media_type="audio/mp4",
+                        filename=os.path.basename(target) + ".m4a")
 
 
 @app.post("/meeting/chat/stream")
