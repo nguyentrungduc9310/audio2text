@@ -1,0 +1,2 @@
+vieneu==3.0.11
+soundfile>=0.13

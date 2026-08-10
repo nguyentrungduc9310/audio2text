@@ -41,6 +41,30 @@ ffmpeg -version | head -n 1
 
 
 # -----------------------------
+# Vietnamese text-to-speech (optional)
+# -----------------------------
+echo ""
+echo "Checking Vietnamese text-to-speech..."
+
+if command -v uv &> /dev/null; then
+    if [ ! -x "venv-tts/bin/python" ]; then
+        # vieneu needs Python 3.11/3.12 and the main venv is 3.9, so it gets an
+        # environment of its own. uv fetches the interpreter if it is missing.
+        uv venv --python 3.12 venv-tts \
+            && uv pip install --python venv-tts/bin/python -r tts/requirements.txt \
+            || echo "TTS setup failed — the app still runs, the read-aloud button will not."
+    fi
+    if [[ "$OSTYPE" == "darwin"* ]] && ! brew list libsndfile &> /dev/null; then
+        # soundfile loads libsndfile at import; without it the worker dies.
+        brew install libsndfile
+    fi
+else
+    echo "uv not found — skipping the read-aloud voice."
+    echo "  brew install uv && ./setup.sh   to enable it later."
+fi
+
+
+# -----------------------------
 # Create venv
 # -----------------------------
 echo ""
