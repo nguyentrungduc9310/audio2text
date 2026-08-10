@@ -463,10 +463,10 @@ class TestReadAloud:
     def idle_job(self):
         """One job exists process-wide, so every test starts from idle."""
         server._tts_job.update(directory=None, state="idle", done=0, total=0,
-                               error=None)
+                               error=None, started=0.0)
         yield
         server._tts_job.update(directory=None, state="idle", done=0, total=0,
-                               error=None)
+                               error=None, started=0.0)
 
     def _meeting(self, meetings_dir, name, summary="Xin chào."):
         folder = meetings_dir / name

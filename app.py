@@ -5,6 +5,7 @@ import time
 import os
 
 from core.meeting_pipeline import display_name
+from core.tts import VOICES as TTS_VOICES
 
 API_URL = os.environ.get("API_URL", "http://127.0.0.1:8000")
 
@@ -262,6 +263,13 @@ meeting_kind = st.sidebar.selectbox(
     disabled=not llm_available,
     help="Quyết định bố cục bản tóm tắt. Feedback cho ra danh sách vấn đề đủ chi "
          "tiết để Claude Code đi tìm và sửa.",
+)
+
+tts_voice = st.sidebar.selectbox(
+    "Giọng đọc biên bản",
+    TTS_VOICES,
+    help="Giọng dùng cho nút 🔊 Nghe ở tab Cuộc họp. Chỉ đọc được bản tóm tắt "
+         "tiếng Việt.",
 )
 
 summarize_model = None
@@ -632,6 +640,106 @@ def _meeting_post(path, payload=None, **params):
     except Exception as e:
         return {"error": str(e)}
 
+def _meeting_bytes(path, **params):
+    """Fetch a binary artefact — st.audio needs the bytes, not a URL."""
+    try:
+        r = requests.get(f"{API_URL}{path}", params=params, timeout=60)
+        return r.content if r.status_code == 200 else None
+    except Exception:
+        return None
+
+
+@st.cache_data(show_spinner=False, max_entries=4)
+def _tts_audio(directory):
+    """The spoken summary, held so a rerun does not refetch three megabytes.
+
+    Keyed on the folder alone. The file only changes when synthesis runs again,
+    and that path clears this cache itself.
+    """
+    return _meeting_bytes("/meeting/tts/audio", directory=directory)
+
+
+def _clear_tts_state():
+    for key in ("tts_dir", "tts_name", "tts_started", "tts_error"):
+        st.session_state.pop(key, None)
+
+
+# Its own fragment so the bar can tick without redrawing the page — and so that
+# when synthesis finishes, the player below is drawn by the outer script rather
+# than inside a fragment that keeps refreshing.
+@st.fragment(run_every=2)
+def _tts_progress():
+    directory = st.session_state.get("tts_dir")
+    if not directory:
+        return
+    state = _meeting_get("/meeting/tts/status", directory=directory)
+    if state.get("state") in ("ready", "error"):
+        st.rerun(scope="app")
+        return
+    done, total = int(state.get("done") or 0), int(state.get("total") or 0)
+    elapsed = int(state.get("elapsed") or 0)
+    st.progress(
+        done / total if total else 0.0,
+        text=f"Đang tạo giọng đọc… {done}/{total or '?'} đoạn "
+             f"· {elapsed // 60:d}:{elapsed % 60:02d}",
+    )
+
+
+def _render_tts_player():
+    """The read-aloud strip: start the job, show progress, then the player.
+
+    Lives outside the meeting-list fragment on purpose. Inside it, the
+    run_every=5 refresh rebuilds the audio element every five seconds and
+    playback dies a few seconds in.
+    """
+    directory = st.session_state.get("tts_dir")
+    if not directory:
+        return
+
+    name = display_name(st.session_state.get("tts_name", ""))
+    if not st.session_state.get("tts_started"):
+        st.session_state["tts_started"] = True
+        result = _meeting_post("/meeting/tts", {
+            "directory": directory, "voice": tts_voice,
+        })
+        if not result.get("ok"):
+            st.session_state["tts_error"] = result.get(
+                "error", "không tạo được giọng đọc")
+
+    error = st.session_state.get("tts_error")
+    if error:
+        st.warning(f"🔊 {name}: {error}")
+        if st.button("Đóng", key="tts_dismiss"):
+            _clear_tts_state()
+            st.rerun(scope="app")
+        return
+
+    status = _meeting_get("/meeting/tts/status", directory=directory)
+    state = status.get("state")
+    if state == "error":
+        st.session_state["tts_error"] = status.get("error",
+                                                   "không tạo được giọng đọc")
+        st.rerun(scope="app")
+    elif state == "running":
+        _tts_progress()
+    elif state == "ready":
+        st.caption(f"🔊 {name}")
+        audio = _tts_audio(directory)
+        if audio:
+            st.audio(audio, format="audio/mp4")
+        else:
+            st.caption("Không tải được file âm thanh.")
+        if st.button("Đóng", key="tts_close"):
+            _clear_tts_state()
+            st.rerun(scope="app")
+    else:
+        # The server forgot this job — it was restarted, or another meeting took
+        # the single slot. Asking again is idempotent: it answers "ready" from
+        # the cache or starts over.
+        st.session_state["tts_started"] = False
+        st.rerun(scope="app")
+
+
 def _render_meeting_list():
     meetings = _meeting_get("/meeting/list", limit=15).get("meetings", [])
     if not meetings:
@@ -665,12 +773,30 @@ def _render_meeting_list():
                 is_summary = what in ("summary", "original")
                 st.markdown(content["content"] if is_summary
                             else f"```\n{content['content']}\n```")
-                st.download_button(
-                    "Tải về", content["content"],
-                    file_name=f"{meeting['name']}-{what}.md" if is_summary
-                    else f"{meeting['name']}-transcript.txt",
-                    key=f"dl_{meeting['name']}_{what}",
-                )
+                col_dl, col_play = st.columns(2)
+                with col_dl:
+                    st.download_button(
+                        "Tải về", content["content"],
+                        file_name=f"{meeting['name']}-{what}.md" if is_summary
+                        else f"{meeting['name']}-transcript.txt",
+                        key=f"dl_{meeting['name']}_{what}",
+                        use_container_width=True,
+                    )
+                with col_play:
+                    # Only the Vietnamese summary. transcript.txt and
+                    # summary.original.md are in whatever language was spoken,
+                    # and this voice reads Vietnamese.
+                    if what == "summary" and st.button(
+                            "🔊 Nghe", key=f"tts_{meeting['name']}",
+                            use_container_width=True):
+                        st.session_state["tts_dir"] = meeting["directory"]
+                        st.session_state["tts_name"] = meeting["name"]
+                        st.session_state["tts_started"] = False
+                        st.session_state.pop("tts_error", None)
+                        # A different voice or an edited summary means new
+                        # audio for the same folder.
+                        _tts_audio.clear()
+                        st.rerun(scope="app")
             col_open, col_copy = st.columns(2)
             with col_open:
                 if st.button("📂 Mở thư mục gốc", key=f"open_{meeting['name']}",
@@ -790,6 +916,11 @@ with tab_meeting:
 
         st.markdown("---")
         st.subheader("Các cuộc họp gần đây")
+
+        # Drawn here, by the outer script, rather than inside the list fragment
+        # below: a run_every=5 refresh rebuilds the audio element every five
+        # seconds, which stops playback a few seconds in.
+        _render_tts_player()
 
         # This list has to refresh too. Rendered once at page load it showed the
         # folder as it looked mid-processing — empty, still named by timestamp —

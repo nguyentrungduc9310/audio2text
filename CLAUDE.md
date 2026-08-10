@@ -41,6 +41,8 @@ ollama pull qwen3.5:9b    # 16GB+ RAM, better quality
 
 - `POST /meeting/start`, `/meeting/stop`, `/meeting/auto` — meeting capture
 - `GET /meeting/status`, `/meeting/list`, `/meeting/read` — capture state and results
+- `POST /meeting/tts`, `GET /meeting/tts/status`, `/meeting/tts/audio` — reading
+  a summary aloud
 
 **`core/` module** — Utilities used by the server:
 - `asr_backend.py` — `ASRBackend` ABC + `CT2Backend`/`MLXBackend`, model alias table, script-aware transcript joining
@@ -58,6 +60,9 @@ ollama pull qwen3.5:9b    # 16GB+ RAM, better quality
   so it was never filled in — and automatic capture, which never opens the
   sidebar, could not have used it at all. Proper nouns are what Whisper gets
   wrong most, and in a company the same handful recurs every day.
+- `tts.py` — the 3.9 side of the read-aloud voice: markdown cleaning, the
+  not-Vietnamese guard, and the subprocess into `venv-tts`. The 3.12 side is
+  `tts/worker.py`, outside the package on purpose.
 - `video_utils.py` — `extract_audio()` via ffmpeg
 - `subtitle.py` — `generate_srt()` for SRT subtitle format
 - `queue_manager.py` — `QueueManager` for batch job tracking
@@ -79,8 +84,11 @@ ollama pull qwen3.5:9b    # 16GB+ RAM, better quality
 ## Key Details
 
 - Python 3.9+, venv at `./venv/`
+- A second venv at `./venv-tts/` (Python 3.12, built by `uv`) holds `vieneu` for
+  the read-aloud voice — see "Reading a summary aloud"
 - System dependency: `ffmpeg` (required for video file support)
-- Optional dependency: `ollama` (for local LLM summarize/translate)
+- Optional dependencies: `ollama` (local LLM summarize/translate), `uv` and
+  `libsndfile` (read-aloud voice)
 - Supported whisper models: tiny, base, small, medium, large-v3, large-v3-turbo (default)
 - Supported upload formats: mp3, wav, m4a (audio); mp4, mov, mkv, avi (video)
 - `core/__init__.py` exports all core classes
@@ -307,6 +315,67 @@ shows it for manual copying rather than reporting failure.
 `POST /meeting/open` reveals the folder in Finder. Both take a path from the
 browser, so both go through `_meeting_dir()`, the same realpath guard as
 `_meeting_documents()`.
+
+### Reading a summary aloud
+
+A summary runs six to fourteen thousand characters, which is five minutes of
+reading for someone who has just spent an hour in the meeting. `🔊 Nghe` on the
+meeting tab reads it out. The voice is VieNeu-TTS v3 Turbo through `vieneu`,
+on-device and Apache 2.0 — the same engine as the sibling VNVoiceClone project.
+
+**It needs a second virtualenv.** `vieneu` requires Python 3.11/3.12 and
+`venv/` is 3.9.6, so `setup.sh` builds `venv-tts/` with `uv` (343 MB; the model
+is another 435 MB in `~/.cache/huggingface`). Without `uv` the step is skipped
+and the button reports that no voice is installed.
+
+`tts/worker.py` therefore runs under a different interpreter than everything
+else, and must not import from `core` — `core/__init__.py` pulls in
+faster-whisper. It carries its own chunker for that reason and talks to
+`core/tts.py` through argv and JSON on stdout, like
+`desktop/recorder/a2t-record.swift`.
+
+A subprocess rather than VNVoiceClone's HTTP backend: the model holds **2.4 GB
+dirty** while resident (RSS reports 62 MB and is misleading), and this app sits
+in the menu bar all day. Process exits, memory returns. Non-JSON stdout is
+skipped, because the HF hub prints an unauthenticated-request warning on every
+run.
+
+Measured on an M3 Pro against a real 6 383-character summary:
+
+| | compute | audio |
+|---|---:|---:|
+| one chunk at a time | 281s | 391s |
+| `infer_batch`, groups of 4 | 237s | 391s |
+| `infer_batch`, groups of 8 | **211s** | 391s |
+
+Isolated, `infer_batch` looked 1.48x faster than sequential; across a whole
+summary it is 1.33x. Bigger groups keep winning, but a group is a step the
+progress bar cannot move inside — at eight it ticks three times in three and a
+half minutes. Hence the elapsed clock beside the counter: without it a bar that
+has not moved for eighty seconds reads as hung.
+
+Synthesis is on demand only. Pre-generating during the pipeline would spend four
+minutes of CPU on summaries nobody plays. The result is cached as
+`summary.speech.m4a` beside `meeting.m4a`, keyed by the sha256 of `summary.md`
+plus the voice, so editing the summary or changing voice regenerates and nothing
+else does. One job runs at a time; a second meeting is refused, not queued.
+
+**Only `summary.md` is offered.** `transcript.txt` and `summary.original.md` are
+in whatever language was spoken — Japanese, for these meetings — and this is a
+Vietnamese voice. `unreadable_reason()` refuses anything more than 15% CJK
+rather than producing six minutes of noise, which matters because `target_lang`
+is a sidebar setting and `ja` is one of its options.
+
+Every line of the cleaned text ends with a full stop, not just headings. The
+chunker packs short lines together with a space, so `**【Báo cáo Sales】**` was
+being read straight into the bullet beneath it.
+
+**The player is rendered outside the meeting-list fragment.** That list is
+`@st.fragment(run_every=5)`; an `st.audio` inside it is rebuilt every five
+seconds and playback dies a few seconds in. The button sets session state and
+calls `st.rerun(scope="app")` — the same scope the meeting picker needs, for the
+same reason. Progress has its own `run_every=2` fragment that reruns the app and
+disappears once the audio exists.
 
 ### macOS app bundle
 

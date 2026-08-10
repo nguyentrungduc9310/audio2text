@@ -1249,8 +1249,8 @@ def meeting_handoff(req: MeetingFolderRequest):
 # Synthesis holds a 2.4 GB model while it runs, so exactly one job exists at a
 # time. A request for a different meeting is refused rather than queued: the
 # user is standing in front of the page waiting for it.
-_tts_job: Dict[str, object] = {"directory": None, "state": "idle",
-                               "done": 0, "total": 0, "error": None}
+_tts_job: Dict[str, object] = {"directory": None, "state": "idle", "done": 0,
+                               "total": 0, "error": None, "started": 0.0}
 _tts_lock = threading.Lock()
 
 
@@ -1314,7 +1314,7 @@ def meeting_tts(req: MeetingTTSRequest):
         if _tts_job["state"] == "running":
             return {"ok": True, "state": "running"}
         _tts_job.update(directory=target, state="running", done=0, total=0,
-                        error=None)
+                        error=None, started=time.time())
 
     threading.Thread(target=_run_tts, args=(target, text, voice),
                      daemon=True).start()
@@ -1330,8 +1330,13 @@ def meeting_tts_status(directory: str):
     with _tts_lock:
         if _tts_job["directory"] != target:
             return {"state": "idle"}
+        started = _tts_job["started"] or 0.0
+        # The bar can only move once per batch of eight, which is over a minute
+        # apart. The clock is what shows it has not hung.
+        elapsed = int(time.time() - started) if started else 0
         return {"state": _tts_job["state"], "done": _tts_job["done"],
-                "total": _tts_job["total"], "error": _tts_job["error"]}
+                "total": _tts_job["total"], "error": _tts_job["error"],
+                "elapsed": elapsed}
 
 
 @app.get("/meeting/tts/audio")

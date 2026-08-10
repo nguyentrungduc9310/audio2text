@@ -12,9 +12,16 @@ import re
 import sys
 
 # vieneu chunks internally at 384 chars. We chunk first anyway, so that progress
-# can be reported per chunk — a six-minute summary is otherwise two silent
-# minutes with nothing on screen.
+# can be reported — a six-minute summary is otherwise five silent minutes with
+# nothing on screen.
 MAX_CHARS = 350
+
+# Measured end to end on a 6 383-character summary (M3 Pro): 281s one chunk at a
+# time, 237s in groups of four, 211s in groups of eight. Bigger groups keep
+# winning, but each one is a step the progress bar cannot move inside — at eight
+# it ticks three times in three and a half minutes, which is why the UI shows an
+# elapsed clock beside it.
+BATCH_SIZE = 8
 
 _SENTENCE_END = re.compile(r"(?<=[.!?…:])\s+|\n+")
 
@@ -55,6 +62,7 @@ def main():
     parser.add_argument("--out", required=True)
     parser.add_argument("--voice", default="Ngọc Lan")
     parser.add_argument("--max-chars", type=int, default=MAX_CHARS)
+    parser.add_argument("--batch-size", type=int, default=BATCH_SIZE)
     args = parser.parse_args()
 
     with open(args.text_file, encoding="utf-8") as handle:
@@ -77,11 +85,14 @@ def main():
     gap = np.zeros(int(rate * 0.25), dtype="float32")
 
     parts = []
-    for index, chunk in enumerate(chunks, start=1):
-        audio = tts.infer(chunk, voice=args.voice)
-        parts.append(np.asarray(audio, dtype="float32"))
-        parts.append(gap)
-        emit({"chunk": index, "of": len(chunks)})
+    done = 0
+    for start in range(0, len(chunks), max(1, args.batch_size)):
+        group = chunks[start:start + max(1, args.batch_size)]
+        for audio in tts.infer_batch(group, voice=args.voice):
+            parts.append(np.asarray(audio, dtype="float32"))
+            parts.append(gap)
+        done += len(group)
+        emit({"chunk": done, "of": len(chunks)})
 
     combined = np.concatenate(parts) if parts else np.zeros(0, dtype="float32")
     peak = float(np.max(np.abs(combined))) if combined.size else 0.0
