@@ -1,6 +1,8 @@
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "desktop"))
 
 import menubar
@@ -48,6 +50,49 @@ class TestStatusLine:
         assert menubar.record_item_title({"recording": True}) == "Dừng và tạo biên bản"
 
 
+class TestStatusItemInstall:
+    """install() has to survive being called, and the tests never checked.
+
+    Everything above this class tests a pure function, on the reasoning that the
+    AppKit wiring is too thin to be worth it. It was not: a call to a method that
+    had been deleted, left behind in refresh_, made install() raise every single
+    time. launcher.py caught the exception and printed it to a stderr that goes
+    nowhere when the app is launched from its bundle, so the status item silently
+    stopped existing for ten days. One assertion here would have caught it.
+    """
+
+    # Module scope because install() defines an Objective-C class, and PyObjC
+    # registers those by name in a process-wide runtime: a second call raises
+    # "MenuController is overriding existing Objective-C class". The app only
+    # ever calls it once, so the limitation is the test's problem, not the code's.
+    @pytest.fixture(scope="module")
+    def controller(self):
+        pytest.importorskip("AppKit")
+
+        # A dead port, so the whole first refresh runs against an empty status —
+        # which is also the state the menu has to degrade into gracefully.
+        api = menubar.Api("http://127.0.0.1:1", timeout=0.2)
+        controller = menubar.install(api, None, "/x/Audio2Text.app", lambda: None)
+
+        yield controller
+
+        menubar.remove(controller)
+
+    def test_removing_it_again_is_safe(self, controller):
+        # remove() runs when an item turns out never to have been drawn, and it
+        # has to cope with having nothing to remove.
+        menubar.remove(None)
+
+    def test_the_status_item_is_built(self, controller):
+        assert controller is not None
+
+    def test_the_first_refresh_completes(self, controller):
+        # install() runs refresh_ once before returning, so a title that has been
+        # filled in is proof the whole method ran rather than raising halfway.
+        assert controller.recordItem.title() == "Ghi ngay"
+        assert controller.statusItem.title() == "Chưa kết nối được"
+
+
 class TestElapsed:
 
     def test_seconds_are_padded(self):
@@ -73,6 +118,15 @@ class TestLoginItem:
         assert "/usr/bin/open" in plist
         assert "Audio2Text.app" in plist
         assert "<key>RunAtLoad</key>" in plist
+
+    def test_a_login_launch_asks_for_no_window(self, tmp_path, monkeypatch):
+        # Everything after --args reaches the app. Environment variables would
+        # not: `open` starts the bundle in a fresh LaunchServices context.
+        plist = menubar.launch_agent_plist("/Users/x/Applications/Audio2Text.app")
+
+        assert "<string>--args</string>" in plist
+        assert "<string>--background</string>" in plist
+        assert plist.index("--args") < plist.index("--background")
 
     def test_enabling_writes_the_agent(self, tmp_path, monkeypatch):
         path = tmp_path / "LaunchAgents" / "com.climbfactory.audio2text.plist"

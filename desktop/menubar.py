@@ -106,6 +106,11 @@ def launch_agent_plist(app_path: str) -> str:
 
     Launching the bundle rather than the Python entry point keeps the app's
     Info.plist in play — which is what lets it reach the microphone at all.
+
+    `--args --background` is how the app tells a login launch from someone
+    opening it by hand: this one gets no window. Everything after --args is
+    handed to the app, and env vars would not do — `open` starts the bundle in a
+    fresh LaunchServices context that inherits nothing from here.
     """
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -116,6 +121,8 @@ def launch_agent_plist(app_path: str) -> str:
     <array>
         <string>/usr/bin/open</string>
         <string>{app_path}</string>
+        <string>--args</string>
+        <string>--background</string>
     </array>
     <key>RunAtLoad</key>      <true/>
 </dict>
@@ -184,6 +191,28 @@ class Api:
 
 
 # --- AppKit wiring ----------------------------------------------------------
+
+
+def remove(controller) -> None:
+    """Take a status item back off the menu bar, and stop its timer.
+
+    Needed because an item can be created successfully and still never be drawn;
+    when that is detected there is no point leaving a timer polling the API every
+    three seconds on behalf of something nobody can see.
+    """
+    if controller is None:
+        return
+
+    try:
+        from AppKit import NSStatusBar
+    except ImportError:
+        return
+
+    try:
+        controller.timer.invalidate()
+        NSStatusBar.systemStatusBar().removeStatusItem_(controller.item)
+    except Exception:
+        pass
 
 
 def install(api: Api, window, app_path: str, on_quit):
@@ -289,7 +318,6 @@ def install(api: Api, window, app_path: str, on_quit):
             self.loginItem.setState_(
                 NSControlStateValueOn if login_item_enabled() else NSControlStateValueOff
             )
-            self.announce(self.state.get("last"))
 
         # -- actions
 
