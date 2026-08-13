@@ -405,15 +405,50 @@ media URL and leaves the playing element alone.
 ### macOS app bundle
 
 `./desktop/build_app.sh --install` builds `Audio2Text.app` into `dist/` and copies
-it to `~/Applications`. The bundle is a wrapper, not a distribution: it holds an
-icon, an `Info.plist` and a launcher that runs `desktop/launcher.py` out of
-`./venv`, so it stays a few hundred KB and always runs the current checkout.
-Moving the project directory means rebuilding. Requires `pywebview`.
+it to `~/Applications`. The bundle is a wrapper, not a distribution: an icon, an
+`Info.plist`, and `desktop/menubar/a2t-menubar.swift` compiled to 420 KB, which
+runs `desktop/launcher.py` out of `./venv`. Nothing else is copied in, so it
+always runs the current checkout; moving the project directory means rebuilding,
+since the path is baked into `A2TProjectDirectory` in the plist. Requires
+`pywebview` and `swiftc`.
 
-The app builds a status item for the **menu bar** — state, record now, the
-auto-record toggle, the folder of a finished meeting, and Quit — and **macOS does
-not draw it when the app is launched from the bundle.** See "The status item the
-system will not draw" below; the app detects this and falls back to the window.
+**The executable has to be a compiled binary.** It was a shell script until the
+status item turned out never to be drawn — see below — so `build_app.sh` now fails
+rather than building an app whose menu bar silently does not exist.
+
+The app is three processes and a status item:
+
+```
+Audio2Text.app/Contents/MacOS/Audio2Text     a2t-menubar, compiled Swift
+  ├─ NSStatusItem 🎙  state, Ghi ngay/Dừng, Tự động ghi, Mở thư mục,
+  │                   Mở biên bản vừa xong, Mở cửa sổ, Tự khởi động, Thoát
+  └─ venv/bin/python desktop/launcher.py --external-menu-bar [--background]
+        ├─ uvicorn server:app          (a child, its own session)
+        ├─ streamlit run app.py        (a child, its own session)
+        └─ the WebKit window, hidden until asked for
+```
+
+The two halves meet at `~/.audio2text/session.json`, written once both servers
+answer and removed on the way out: the API URL, because the launcher picks its
+ports at random to stay clear of `./start.sh`; a control port and token; and the
+child pids, so the menu bar can still clean up if the launcher is killed outright
+rather than asked to quit.
+
+`Mở cửa sổ` and Quit go over that control socket — **not** a signal. The
+launcher's main thread sits inside `NSApp.run()` and never executes Python
+bytecode, so `SIGTERM` is never processed; and killing it outright cannot reach
+uvicorn and streamlit, which are spawned into their own sessions. `quit` is
+answered before it is acted on, because the socket dies with the process. The
+token is checked with `compare_digest` and the session file is mode 600: any other
+account on the machine can reach a loopback port, and `quit` ends a recording.
+
+If `a2t-menubar` dies, `_watch_parent` notices the parent become 1 and shows the
+window, because the alternative is a running app with no icon, no window and no
+Dock icon.
+
+`desktop/menubar.py` is the same menu in Python, and now only reachable by running
+`desktop/launcher.py` from a terminal, where status items do get drawn. That path
+is how the feature was developed, and is the reason it was believed to work.
 
 #### The status item the system will not draw
 
@@ -442,17 +477,20 @@ declines to draw an item for a client whose identity does not match the app that
 was launched. Run the identical code from a terminal, where the two agree, and
 the icon appears at once — which is how the feature came to be believed working.
 
-`menu_bar_item_count()` and `menu_bar_is_drawn()` in `launcher.py` therefore
-verify the item two seconds after creating it, and `_menu_bar["installed"]` means
-*drawn*, not *created*. This matters beyond honesty: hide-on-close is guarded by
-that flag, and hiding the window on the strength of an icon that was never drawn
-would leave a running app with no window, no menu bar and — in background mode —
-no Dock icon either.
+The fix is the last row of that table: `a2t-menubar.swift`, compiled into the
+bundle, owns the status item. Freezing the launcher with py2app or PyInstaller
+would have worked too and would also unlock banner notifications, but it replaces
+the build rather than adding 400 lines to it, and `swiftc` is already a
+dependency.
 
-Fixing it for real needs the process image inside the bundle: a compiled menu bar
-owner (`swiftc` is already a build dependency, see "Meeting capture") or freezing
-the launcher with py2app/PyInstaller, which is what the notification story asks
-for as well.
+The Python path is still guarded, because it is still reachable and it still
+fails the same way when run from a bundle: `menu_bar_item_count()` and
+`menu_bar_is_drawn()` verify the item two seconds after creating it, so
+`_menu_bar["installed"]` means *drawn*, not *created*. That matters beyond
+honesty — hide-on-close is guarded by that flag, and hiding the window on the
+strength of an icon that was never drawn leaves a running app that cannot be
+reached. On a two-display machine the count rises by two, which is why the check
+asks whether it rose rather than by how much.
 
 #### Closing the window, and starting without one
 
@@ -553,22 +591,31 @@ attempts failed, each for a different reason, and the third is not fixable here:
   permission prompt does nothing, which is exactly what was reported.
 
 So `status_icon` turns `✅` and a hidden menu item appears naming the meeting;
-clicking it opens the folder and marks it seen (`unopened_meeting`). Reinstating
-banners needs a real signing identity and an interpreter inside the bundle —
-i.e. py2app or PyInstaller.
+clicking it opens the folder and marks it seen (`unopened_meeting`).
+
+Half of that third bullet has since been undone: the bundle's executable *is* a
+compiled binary now, so a notification posted from `a2t-menubar` would carry the
+app's own identity rather than Python's. Whether the permission prompt then works
+has not been tested, and a real signing identity may still be the missing half.
+Nothing in the app posts banners today.
 
 Two things the bundle has to work around:
 
-- **Architecture.** A shell-script executable has no Mach-O header, so
-  LaunchServices may start the app under Rosetta. The system Python is universal
-  and starts fine, but the venv's wheels are arm64-only and the first
-  `import pydantic_core` dies on a dlopen mismatch. Fixed by pinning
-  `LSArchitecturePriority` and `arch -arm64` in the launcher, with a
-  `sysctl.proc_translated` re-exec in `launcher.py` as a backstop.
-- **Bundle identity.** The launcher hands off to `venv/bin/python`, which lives
-  outside the bundle, so AppKit resolves the main bundle to the Python framework.
-  `_adopt_bundle_identity()` sets the Dock icon and `CFBundleName` by hand. The
-  process name in Activity Monitor still reads "Python"; fixing that properly
+- **Architecture.** This was acute while the executable was a shell script: with
+  no Mach-O header to inspect, LaunchServices could start the app under Rosetta,
+  and while the system Python is universal, the venv's wheels are arm64-only, so
+  the first `import pydantic_core` died on a dlopen mismatch. The executable is
+  now a native binary and LaunchServices can read it, but `LSArchitecturePriority`
+  and the `sysctl.proc_translated` re-exec in `launcher.py` both stay as
+  backstops. `_native_arch_command()` carries `sys.argv[1:]` through that re-exec,
+  which it did not, so a login launch used to lose `--background`.
+- **Bundle identity.** `a2t-menubar` has its own, being a real executable inside
+  the bundle — which is the whole reason the status item now appears. The window
+  does not: it belongs to `launcher.py`, running under `venv/bin/python` from
+  outside the bundle, so AppKit resolves *its* main bundle to the Python
+  framework. `_adopt_bundle_identity()` sets the Dock icon and `CFBundleName` by
+  hand for that process. The process name in Activity Monitor still reads
+  "Python"; fixing that properly
   needs the interpreter inside the bundle (py2app/PyInstaller).
 
 ### Things that were tried and removed

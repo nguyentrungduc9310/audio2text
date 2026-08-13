@@ -16,12 +16,15 @@ where the app went. Quit lives in the menu bar, and nowhere else.
 """
 
 import atexit
+import json
 import os
+import secrets
 import shutil
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import urllib.error
@@ -51,6 +54,12 @@ LOG_DIR = os.path.join(os.path.expanduser("~"), "Library", "Logs", "Audio2Text")
 # means a person asked for the app just now and should be given a window.
 BACKGROUND_FLAG = "--background"
 
+# Passed by a2t-menubar, the compiled binary the bundle now runs. It owns the
+# status item because one created here is never drawn — see "The status item the
+# system will not draw" in CLAUDE.md — so this process must not build a second
+# one, and must instead take instructions about the window over a socket.
+EXTERNAL_MENU_BAR_FLAG = "--external-menu-bar"
+
 # Alongside context.md and glossary.json, which is where this app keeps state.
 STATE_DIR = os.path.join(os.path.expanduser("~"), ".audio2text")
 
@@ -64,8 +73,10 @@ CLOSE_NOTICE = (
 _children = []
 
 # Whether the menu bar came up. Closing the window is only safe to intercept
-# when there is something left to reopen it from.
-_menu_bar = {"installed": False, "controller": None}
+# when there is something left to reopen it from. "installed" is one drawn by
+# macOS here; "external" is one owned by a2t-menubar, the compiled binary the
+# bundle runs, which is the only kind that gets drawn from a bundle launch.
+_menu_bar = {"installed": False, "external": False, "controller": None}
 
 
 def _log_file(name):
@@ -107,14 +118,21 @@ def should_show_window_at_start(argv):
     return BACKGROUND_FLAG not in list(argv)
 
 
+def has_external_menu_bar(argv):
+    """Whether a2t-menubar is running this process and owning the menu bar."""
+    return EXTERNAL_MENU_BAR_FLAG in list(argv)
+
+
 def should_hide_on_close():
     """Whether closing the window should hide it and leave capture running.
 
-    Only true once the menu bar is up. Hiding without one would leave a running
-    app with no window, no Dock icon and no way to quit it — and the menu bar has
-    already failed silently for ten days once, so this is not hypothetical.
+    Only true while there is a menu bar to bring it back from — one drawn by
+    macOS here, or one owned by a2t-menubar. Hiding without either would leave a
+    running app with no window, no Dock icon and no way to quit it, and the menu
+    bar has already failed silently for ten days once, so this is not
+    hypothetical.
     """
-    return bool(_menu_bar["installed"])
+    return bool(_menu_bar["installed"] or _menu_bar["external"])
 
 
 def close_notice_path():
@@ -178,6 +196,165 @@ def _capture_own_output():
     return path
 
 
+def session_path():
+    """Where the ports of a running launcher are published.
+
+    a2t-menubar needs the API port to draw its menu, and the launcher picks that
+    port at random so as never to collide with ./start.sh or the container. A file
+    is the whole protocol: written once both servers answer, removed on the way
+    out. The pids are in it so the menu bar can still clean up if this process is
+    killed outright rather than asked to quit.
+    """
+    return os.path.join(STATE_DIR, "session.json")
+
+
+def session_document(api_port, ui_port, control_port, token):
+    return {
+        "api_url": f"http://127.0.0.1:{api_port}",
+        "ui_url": f"http://127.0.0.1:{ui_port}",
+        "control_port": control_port,
+        "control_token": token,
+        "launcher_pid": os.getpid(),
+        "child_pids": [process.pid for process in _children],
+    }
+
+
+def write_session(document):
+    """Publish the session, readable only by this user.
+
+    The control token is in it, and a loopback port is reachable by every other
+    account on the machine — so the file mode is the thing that keeps somebody
+    else from stopping a recording halfway through.
+    """
+    path = session_path()
+
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+
+        with os.fdopen(descriptor, "w") as handle:
+            json.dump(document, handle)
+    except OSError:
+        traceback.print_exc()
+
+
+def clear_session():
+    try:
+        os.remove(session_path())
+    except OSError:
+        pass
+
+
+def parse_control_line(line, token):
+    """The command in one line from a2t-menubar, or "" if it is not ours.
+
+    The line is "<token> <command>". Every other account on this machine can
+    reach a loopback port, and `quit` stops a recording halfway through, so an
+    unproven command is not a command.
+    """
+    parts = (line or "").strip().split(None, 1)
+
+    if len(parts) != 2 or not secrets.compare_digest(parts[0], token):
+        return ""
+
+    return parts[1].strip().lower()
+
+
+def control_reply(command, handle):
+    """Act on one command. Returns what to send back.
+
+    Kept apart from the socket so it can be tested without one. Unknown commands
+    are named in the reply rather than ignored, because the two halves of this app
+    are built separately and can drift.
+    """
+    if command == "ping":
+        return "ok"
+
+    if command == "show":
+        _on_main_thread(handle.show)
+        return "ok"
+
+    if command == "hide":
+        _on_main_thread(handle.hide)
+        return "ok"
+
+    if command == "quit":
+        # Answered before acting: the socket dies with the process.
+        return "ok"
+
+    if not command:
+        return "unauthorised"
+
+    return f"unknown command {command!r}"
+
+
+def _serve_control(handle, token):
+    """Listen for window commands from a2t-menubar. Returns the port, or 0.
+
+    A socket rather than a signal: the main thread sits inside NSApp.run() and
+    never executes Python bytecode, so a signal handler registered here is never
+    reached. Verified — SIGTERM does not stop this process.
+    """
+    try:
+        listener = socket.socket()
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(4)
+    except OSError:
+        traceback.print_exc()
+        return 0
+
+    port = listener.getsockname()[1]
+
+    def serve():
+        while True:
+            try:
+                connection, _ = listener.accept()
+            except OSError:
+                return
+
+            command = ""
+
+            with connection:
+                try:
+                    line = connection.recv(256).decode("utf-8", "replace")
+                    command = parse_control_line(line, token)
+                    connection.sendall(f"{control_reply(command, handle)}\n".encode())
+                except OSError:
+                    continue
+
+            if command == "quit":
+                shutdown()
+                os._exit(0)
+
+    threading.Thread(target=serve, daemon=True, name="control").start()
+
+    return port
+
+
+def _watch_parent(handle, interval=5.0):
+    """Show the window if a2t-menubar dies, so the app cannot be left stranded.
+
+    Without its menu bar this process has no icon, and in background mode no
+    window and no Dock icon either — a running app that cannot be reached or quit.
+    A parent of 1 means the binary that spawned us is gone.
+    """
+    def check():
+        if os.getppid() != 1:
+            _delay(interval, check)
+            return
+
+        print("menu bar: a2t-menubar exited; showing the window", flush=True)
+        _menu_bar["external"] = False
+        handle.show()
+
+    # webview.start() calls this on a worker thread, and a timer scheduled there
+    # goes onto a run loop that never runs. The first one has to be placed from
+    # the main thread; the rest are placed by the timer itself, which fires there.
+    _on_main_thread(lambda: _delay(interval, check))
+
+
 def _free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -201,6 +378,8 @@ def _spawn(args, env, name):
 
 
 def shutdown():
+    clear_session()
+
     for process in _children:
         if process.poll() is not None:
             continue
@@ -411,6 +590,19 @@ def main():
 
     _adopt_bundle_identity()
 
+    if has_external_menu_bar(sys.argv[1:]):
+        # a2t-menubar owns the menu bar and needs two things: somewhere to read
+        # the API port, and a way to ask for the window. It has no icon of ours
+        # to fight over, so no status item is built here at all.
+        _menu_bar["external"] = True
+        token = secrets.token_hex(16)
+        control_port = _serve_control(handle, token)
+        write_session(session_document(api_port, ui_port, control_port, token))
+        print(f"external menu bar: control port {control_port}", flush=True)
+
+        webview.start(_watch_parent, (handle,), private_mode=False)
+        return
+
     webview.start(_start_menu_bar, (api_port, handle, showing_window),
                   private_mode=False)
 
@@ -429,7 +621,13 @@ def _on_main_thread(work):
         work()
         return
 
-    NSOperationQueue.mainQueue().addOperationWithBlock_(work)
+    # Wrapped rather than passed: these blocks are declared void, and PyObjC
+    # raises "did not return None, expecting void return value" if the Python
+    # side hands anything back. Callers should not have to think about it.
+    def run():
+        work()
+
+    NSOperationQueue.mainQueue().addOperationWithBlock_(run)
 
 
 # Status items live in the menu bar window layer. Counting what is on screen
@@ -482,14 +680,23 @@ def menu_bar_is_drawn(before, after):
 
 
 def _delay(seconds, work):
-    """Run work later on the main thread. Returns False if it could not schedule."""
+    """Run work later on the main thread. Returns False if it could not schedule.
+
+    Must be called from the main thread: a timer scheduled anywhere else lands on
+    a run loop that never runs, and never fires.
+    """
     try:
         from Foundation import NSTimer
     except ImportError:
         return False
 
-    NSTimer.scheduledTimerWithTimeInterval_repeats_block_(seconds, False,
-                                                          lambda _timer: work())
+    # The block is void, so the return value of work() is dropped here rather
+    # than raising out of PyObjC — see _on_main_thread.
+    def fire(_timer):
+        work()
+
+    NSTimer.scheduledTimerWithTimeInterval_repeats_block_(seconds, False, fire)
+
     return True
 
 
@@ -542,9 +749,13 @@ def _show_close_notice():
     background and an app ignoring you.
     """
     try:
-        from AppKit import NSAlert, NSImage
+        from AppKit import NSAlert, NSApplication, NSImage
     except ImportError:
         return
+
+    # The window has just been hidden and the Dock icon has gone with it, so
+    # without this the one notice the app ever shows can open behind something.
+    NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
 
     alert = NSAlert.alloc().init()
     alert.setMessageText_("Audio2Text vẫn đang chạy")

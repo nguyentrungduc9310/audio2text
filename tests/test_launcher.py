@@ -1,6 +1,7 @@
 import importlib.util
 import inspect
 import os
+import types
 
 import pytest
 
@@ -59,6 +60,86 @@ class TestToolPath:
         # either one silently reintroduces the "ffmpeg not found" failure.
         assert "/opt/homebrew/bin" in launcher.EXTRA_PATH
         assert "/usr/local/bin" in launcher.EXTRA_PATH
+
+
+class TestExternalMenuBar:
+    """a2t-menubar owns the menu bar, and needs two things from this process.
+
+    It is a compiled binary inside the bundle because that is the only kind of
+    process macOS will draw a status item for here. So it has to be told the API
+    port, which is picked at random, and it has to be able to move a window it
+    does not own.
+    """
+
+    def test_the_flag_is_what_marks_an_external_menu_bar(self, launcher):
+        assert launcher.has_external_menu_bar(["--external-menu-bar"]) is True
+        assert launcher.has_external_menu_bar(["--background"]) is False
+
+    def test_an_external_menu_bar_is_enough_to_hide_on_close(self, launcher, monkeypatch):
+        monkeypatch.setitem(launcher._menu_bar, "installed", False)
+        monkeypatch.setitem(launcher._menu_bar, "external", True)
+
+        assert launcher.should_hide_on_close() is True
+
+    def test_the_session_carries_what_the_menu_bar_cannot_guess(self, launcher):
+        document = launcher.session_document(8000, 8501, 51234, "secret")
+
+        assert document["api_url"] == "http://127.0.0.1:8000"
+        assert document["ui_url"] == "http://127.0.0.1:8501"
+        assert document["control_port"] == 51234
+        assert document["control_token"] == "secret"
+
+    def test_the_session_file_is_private_and_goes_away(self, launcher, monkeypatch, tmp_path):
+        # It holds the control token, and any other account on the machine can
+        # reach a loopback port — so the mode is what stops somebody else ending
+        # a recording halfway through.
+        monkeypatch.setattr(launcher, "STATE_DIR", str(tmp_path / "state"))
+
+        launcher.write_session({"api_url": "http://127.0.0.1:1"})
+        path = launcher.session_path()
+
+        assert os.path.exists(path)
+        assert oct(os.stat(path).st_mode)[-3:] == "600"
+
+        launcher.clear_session()
+
+        assert not os.path.exists(path)
+
+    def test_clearing_a_session_that_is_not_there_is_not_an_error(self, launcher, monkeypatch,
+                                                                 tmp_path):
+        monkeypatch.setattr(launcher, "STATE_DIR", str(tmp_path))
+
+        launcher.clear_session()
+
+    def test_a_command_needs_the_token(self, launcher):
+        assert launcher.parse_control_line("tok show", "tok") == "show"
+        assert launcher.parse_control_line("wrong show", "tok") == ""
+        assert launcher.parse_control_line("show", "tok") == ""
+        assert launcher.parse_control_line("", "tok") == ""
+
+    def test_the_command_is_taken_as_written_but_not_as_typed(self, launcher):
+        assert launcher.parse_control_line("tok  SHOW \n", "tok") == "show"
+
+    def test_show_and_hide_reach_the_window(self, launcher, monkeypatch):
+        # _on_main_thread queues onto a run loop that pytest never runs.
+        monkeypatch.setattr(launcher, "_on_main_thread", lambda work: work())
+        calls = []
+        handle = types.SimpleNamespace(show=lambda: calls.append("show"),
+                                       hide=lambda: calls.append("hide"))
+
+        assert launcher.control_reply("show", handle) == "ok"
+        assert launcher.control_reply("hide", handle) == "ok"
+        assert calls == ["show", "hide"]
+
+    def test_an_unproven_command_is_refused_rather_than_obeyed(self, launcher):
+        assert launcher.control_reply("", None) == "unauthorised"
+
+    def test_an_unknown_command_says_so(self, launcher):
+        assert "explode" in launcher.control_reply("explode", None)
+
+    def test_quit_is_acknowledged_before_anything_is_stopped(self, launcher):
+        # The reply has to go out first; the socket dies with the process.
+        assert launcher.control_reply("quit", None) == "ok"
 
 
 class TestMenuBarIsActuallyDrawn:
