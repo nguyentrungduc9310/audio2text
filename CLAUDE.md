@@ -410,28 +410,102 @@ icon, an `Info.plist` and a launcher that runs `desktop/launcher.py` out of
 `./venv`, so it stays a few hundred KB and always runs the current checkout.
 Moving the project directory means rebuilding. Requires `pywebview`.
 
-The app puts a status item in the **menu bar** — state, record now, the
-auto-record toggle, the folder of a finished meeting, and Quit.
+The app builds a status item for the **menu bar** — state, record now, the
+auto-record toggle, the folder of a finished meeting, and Quit — and **macOS does
+not draw it when the app is launched from the bundle.** See "The status item the
+system will not draw" below; the app detects this and falls back to the window.
 
-**Closing the window quits.** It used to hide the window and leave capture
-running, on the reasoning that automatic recording is worthless if it only runs
-while someone keeps a window open. That reasoning is sound and the behaviour was
-still wrong: nothing on screen said the app was still alive, so an app that
-ignored its own close button read as broken, and it was reported as a bug twice.
-The cost is now explicit — capture runs only while the app is open, so the app
-has to be left running overnight for the next morning's meeting to be recorded.
-`atexit` runs `shutdown()`, so the API and UI children go with it.
+#### The status item the system will not draw
 
-`LSUIElement` in the plist does *not* keep it out of the Dock: pywebview runs
-`app.setActivationPolicy_(0)` at import, so there is a Dock icon too. It is
-labelled "Audio2Text" thanks to `_adopt_bundle_identity()`.
+`install()` succeeds, `NSStatusItem.isVisible()` answers true, the item has an
+`NSStatusBarWindow` and a 39×22 button carrying `🎙` — and the menu bar stays
+exactly as it was. Nothing is logged, because nothing failed.
+
+The window server never draws it. Measured by counting on-screen windows in the
+menu bar layer (25) before and after, which is the only check that matches what
+a person can see:
+
+| how the same code is launched | item drawn |
+|---|---|
+| `venv/bin/python desktop/launcher.py` from a terminal | **yes**, 12 → 13 |
+| from `Audio2Text.app` | no, 12 → 12 |
+| from a four-key `Info.plist` bundle, unsigned | no |
+| from a bundle whose executable is a **compiled Swift binary** | **yes**, 12 → 13 |
+
+So it is not the notch, not menu bar space, not `LSUIElement`, not the ad-hoc
+signature, not `_adopt_bundle_identity()`, and not `arch -arm64`. It is the same
+root cause as the notification story below: the bundle's executable is a shell
+script that hands off to `venv/bin/python`, so the running process image is
+Apple's `Python.app`. LaunchServices registered `com.climbfactory.audio2text`
+while the item is attributed to `com.apple.python3`, and the system quietly
+declines to draw an item for a client whose identity does not match the app that
+was launched. Run the identical code from a terminal, where the two agree, and
+the icon appears at once — which is how the feature came to be believed working.
+
+`menu_bar_item_count()` and `menu_bar_is_drawn()` in `launcher.py` therefore
+verify the item two seconds after creating it, and `_menu_bar["installed"]` means
+*drawn*, not *created*. This matters beyond honesty: hide-on-close is guarded by
+that flag, and hiding the window on the strength of an icon that was never drawn
+would leave a running app with no window, no menu bar and — in background mode —
+no Dock icon either.
+
+Fixing it for real needs the process image inside the bundle: a compiled menu bar
+owner (`swiftc` is already a build dependency, see "Meeting capture") or freezing
+the launcher with py2app/PyInstaller, which is what the notification story asks
+for as well.
+
+#### Closing the window, and starting without one
+
+**Closing the window hides it; the app keeps running.** It quit for a while
+instead, because the first version hid the window and left capture running with
+nothing on screen to say so, which reads as an app ignoring its own close button
+and was reported as a bug twice in two days. What made that reading inevitable
+was the app opening *as a window*: close it and quit is the only reasonable
+meaning. So the window is no longer the app —
+
+- the login item passes `--args --background`, and a launch at login opens no
+  window at all, so a meeting the next morning is recorded without anybody
+  leaving a window open overnight;
+- the Dock icon follows the window rather than the app (`_WindowHandle`), so
+  while nothing is on screen there is nothing to click but the menu bar;
+- the first close ever says where the window went, once, recorded in
+  `~/.audio2text/window-close-notice-seen`.
+
+Everything above is guarded by the menu bar actually being drawn. Where it is
+not — which today is every launch from the bundle — the close quits and the
+window is shown even when `--background` asked for none.
+
+`--background` has to survive two hand-offs: `build_app.sh` writes `"$@"` into
+the bundle's launcher script, and `_native_arch_command()` carries `sys.argv[1:]`
+through the Rosetta re-exec. Environment variables would not do the job, because
+`open` starts the bundle in a fresh LaunchServices context.
+
+The Dock icon is managed at runtime, not by the plist: `LSUIElement` does *not*
+keep the app out of the Dock, because pywebview runs `app.setActivationPolicy_(0)`
+at import. Accessory policy has no Dock icon **and no menu bar** — and the menu
+bar is where the Edit menu lives, which is what carries Cmd+C into the web view —
+so the policy follows the window instead of being set once.
+
+**The launcher's own output goes to `launcher.log`.** It used to go nowhere: a
+bundle launch has no terminal, so `menu bar unavailable: ...` was printed into a
+void every time. A deleted method left one call behind in `refresh_`, which made
+`install()` raise on every launch from 3 August, and the status item simply
+stopped existing for ten days with no trace of why. `should_capture_output()`
+leaves a real terminal alone so a developer still sees what they ran, and
+`tests/test_menubar.py` now calls `install()` for real — one assertion that
+would have caught it.
+
+`SIGTERM` does not stop the app. The handler is registered, but the main thread
+sits inside `NSApp.run()` and never executes Python bytecode, so the signal is
+never processed. Quit from the menu, or send the Apple event the Dock sends.
 
 **`MenuController` is the `NSApplication` delegate, and answers termination
-itself.** This was first needed because pywebview's `applicationShouldTerminate_`
-asks every window whether it may close, and the old `closing` handler said no —
-which refused Dock > Quit and Cmd+Q as well, leaving no way to quit at all. That
-handler is gone now, so pywebview's own answer would work; the override stays
-because it runs `shutdown()` on the way out, and an orphaned uvicorn holding a
+itself.** This is what keeps Quit working while the close button is being
+cancelled: pywebview answers `applicationShouldTerminate_` by asking every window
+whether it may close, and the `closing` handler says no — which refused Dock >
+Quit and Cmd+Q as well, leaving no way to quit at all. Closing a window and
+quitting the app are different questions, so they get different answers. The
+override also runs `shutdown()` on the way out, and an orphaned uvicorn holding a
 port is a worse failure than a redundant delegate. It also has to reimplement
 `applicationSupportsSecureRestorableState_`, which pywebview's delegate provided.
 Verified by sending the same Apple event the Dock sends: all three processes gone
@@ -449,9 +523,11 @@ Two things about `desktop/menubar.py` that cost time:
 
 `desktop/launcher.py` picks free ports (so it never collides with `./start.sh` or
 the container), starts the API and Streamlit as children, waits for both, and
-shows the UI in a WebKit window. Closing the window kills the children. Server
-output goes to `~/Library/Logs/Audio2Text/{api,ui}.log`; startup failures surface
-as a dialog with the log tail rather than a silent exit.
+shows the UI in a WebKit window unless `--background` asked it not to. Quitting
+kills the children, and so does closing the window when there is no menu bar to
+put the app behind. Output goes to
+`~/Library/Logs/Audio2Text/{launcher,api,ui}.log`; startup failures surface as a
+dialog with the log tail rather than a silent exit.
 
 **Downloads need turning on.** pywebview defaults `ALLOW_DOWNLOADS` to `False`,
 and WKWebView then treats a download link as ordinary navigation: the "Tải về"
