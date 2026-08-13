@@ -1,12 +1,18 @@
-"""Desktop launcher: runs the API and UI as child processes inside a native window.
+"""Desktop launcher: runs the API and UI as child processes behind a menu bar item.
 
 Started by the Audio2Text.app bundle. Picks free ports so it never collides with
 a `./start.sh` session or the Docker container, waits for both servers to answer,
 then hands the UI to a WebKit window.
 
-The app lives in the menu bar rather than the Dock. Closing the window hides it
-and leaves capture running, because automatic recording is worthless if it stops
-the moment you tidy your screen. Quit from the menu bar to stop the servers.
+The app is the menu bar item; the window is a thing you open when you want it.
+Started by the login item it shows no window at all, so a meeting the next
+morning is recorded without anybody having to leave a window open overnight.
+
+Closing the window hid it and left capture running once before, and that was
+reported as a broken close button twice in two days — because the app had opened
+*as a window*, so closing it could only mean quit. It no longer does: there is no
+Dock icon, the window is absent until asked for, and the first close says once
+where the app went. Quit lives in the menu bar, and nowhere else.
 """
 
 import atexit
@@ -17,6 +23,7 @@ import socket
 import subprocess
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.request
 
@@ -39,6 +46,20 @@ STARTUP_TIMEOUT = 120
 
 # Launched from Finder there is no terminal to print to, so the servers log here.
 LOG_DIR = os.path.join(os.path.expanduser("~"), "Library", "Logs", "Audio2Text")
+
+# Passed by the login item. Everything else — Finder, the Dock, `open` by hand —
+# means a person asked for the app just now and should be given a window.
+BACKGROUND_FLAG = "--background"
+
+# Alongside context.md and glossary.json, which is where this app keeps state.
+STATE_DIR = os.path.join(os.path.expanduser("~"), ".audio2text")
+
+CLOSE_NOTICE = (
+    "Cửa sổ đã đóng, nhưng Audio2Text vẫn chạy ở thanh menu — biểu tượng 🎙 "
+    "cạnh đồng hồ — để còn tự ghi cuộc họp tiếp theo.\n\n"
+    "Bấm vào biểu tượng đó để mở lại cửa sổ, hoặc chọn “Thoát Audio2Text” "
+    "để tắt hẳn."
+)
 
 _children = []
 
@@ -73,6 +94,88 @@ def _with_tool_path(env):
     env["PATH"] = os.pathsep.join(parts)
 
     return env
+
+
+def should_show_window_at_start(argv):
+    """Whether to open the window on launch, or start in the menu bar alone.
+
+    The login item passes --background, so a machine that has just been switched
+    on gets the app armed and out of the way. Anything else means somebody opened
+    it by hand a second ago, and an app that then shows nothing at all is
+    indistinguishable from one that failed to start.
+    """
+    return BACKGROUND_FLAG not in list(argv)
+
+
+def should_hide_on_close():
+    """Whether closing the window should hide it and leave capture running.
+
+    Only true once the menu bar is up. Hiding without one would leave a running
+    app with no window, no Dock icon and no way to quit it — and the menu bar has
+    already failed silently for ten days once, so this is not hypothetical.
+    """
+    return bool(_menu_bar["installed"])
+
+
+def close_notice_path():
+    return os.path.join(STATE_DIR, "window-close-notice-seen")
+
+
+def close_notice_needed():
+    """Whether the "still running" notice has yet to be shown on this machine."""
+    return not os.path.exists(close_notice_path())
+
+
+def remember_close_notice():
+    """Record that the notice has been shown, so it is shown exactly once."""
+    path = close_notice_path()
+
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+
+        with open(path, "w") as handle:
+            handle.write("shown\n")
+    except OSError:
+        # A notice that cannot be remembered is better shown again than not shown.
+        pass
+
+
+def should_capture_output(stream):
+    """Whether to send our own output to a log file rather than leave it alone.
+
+    A terminal is left alone, so a developer running this by hand still sees what
+    it prints. Launched from the bundle there is no terminal: stdout and stderr go
+    nowhere, which is how "menu bar unavailable: ..." was printed into a void
+    every three seconds for ten days while nobody could see it.
+    """
+    try:
+        return not stream.isatty()
+    except (AttributeError, ValueError):
+        return True
+
+
+def _capture_own_output():
+    """Point our own stdout and stderr at a log file. Returns the path, or ""."""
+    if not should_capture_output(sys.stderr):
+        return ""
+
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        path = os.path.join(LOG_DIR, "launcher.log")
+        handle = open(path, "w")
+
+        # dup2 rather than reassigning sys.stdout, so output from C extensions
+        # and from anything AppKit prints lands in the same file.
+        os.dup2(handle.fileno(), 1)
+        os.dup2(handle.fileno(), 2)
+        handle.close()
+
+        sys.stdout.reconfigure(line_buffering=True)
+        sys.stderr.reconfigure(line_buffering=True)
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+    return path
 
 
 def _free_port():
@@ -158,6 +261,15 @@ def _fail(message, detail=""):
     sys.exit(1)
 
 
+def _native_arch_command(executable, script, argv):
+    """The command that re-runs us natively, arguments and all.
+
+    Carrying argv across matters: without it a login-item launch loses
+    --background and pops a window open on every boot.
+    """
+    return ["arch", "-arm64", executable, script, *list(argv)]
+
+
 def _ensure_native_arch():
     """Re-exec natively if LaunchServices started us under Rosetta.
 
@@ -187,7 +299,7 @@ def _ensure_native_arch():
     try:
         os.execve(
             "/usr/bin/arch",
-            ["arch", "-arm64", sys.executable, script],
+            _native_arch_command(sys.executable, script, sys.argv[1:]),
             env,
         )
     except OSError:
@@ -197,6 +309,11 @@ def _ensure_native_arch():
 
 def main():
     _ensure_native_arch()
+    _capture_own_output()
+
+    # The arguments decide whether a window opens, so they are the first thing
+    # worth knowing when the app comes up looking wrong.
+    print(f"launcher starting, argv={sys.argv[1:]}", flush=True)
 
     if not os.path.exists(PYTHON):
         _fail(f"No virtualenv at {PYTHON}. Run ./setup.sh in {PROJECT_DIR}.")
@@ -252,73 +369,283 @@ def main():
     # WebKit guessed the encoding and mangled every Vietnamese accent.
     webview.settings["ALLOW_DOWNLOADS"] = True
 
+    showing_window = should_show_window_at_start(sys.argv[1:])
+
+    # Hidden for a login-item launch. cocoa.first_show() skips ordering the
+    # window front when hidden but still runs the event loop, so the menu bar
+    # comes up either way.
     window = webview.create_window(
         "Audio2Text",
         f"http://127.0.0.1:{ui_port}",
         width=1440,
         height=960,
         min_size=(1024, 700),
+        hidden=not showing_window,
     )
 
-    # Closing the window quits, which is what every other app does and what was
-    # asked for. It did hide the window instead, so that automatic capture kept
-    # running with nothing on screen — but nothing said so, and an app that
-    # ignores its own close button reads as broken. The cost is real and worth
-    # stating: capture only runs while the app is open, so it has to be left
-    # running for a meeting the next morning to be recorded.
+    handle = _WindowHandle(window)
+
+    # Hide on close rather than quit, so capture outlives tidying your screen.
+    # Returning True cancels the close; see BrowserView.should_close.
     #
-    # atexit runs shutdown(), so the API and UI children go with it.
+    # This was removed once for good reason — a window that refuses to close
+    # reads as broken — and comes back only with the two things that were
+    # missing then: the Dock icon goes with the window, so the menu bar is
+    # visibly the whole app, and a notice the first time says where the window
+    # went. Without a menu bar to reopen it from, the close is left alone.
+    def _hide_instead_of_closing():
+        if not should_hide_on_close():
+            return False
+
+        handle.hide()
+
+        if close_notice_needed():
+            # Recorded first: a notice that fails to draw must not become a
+            # notice that appears every single time.
+            remember_close_notice()
+            _on_main_thread(_show_close_notice)
+
+        return True
+
+    window.events.closing += _hide_instead_of_closing
+
     _adopt_bundle_identity()
 
-    webview.start(_start_menu_bar, (api_port, window), private_mode=False)
+    webview.start(_start_menu_bar, (api_port, handle, showing_window),
+                  private_mode=False)
 
 
-def _start_menu_bar(api_port, window):
+def _on_main_thread(work):
+    """Run work on the main thread, which is the only place AppKit may be used.
+
+    webview.start() hands its callback to a worker thread, and NSStatusBar is
+    main-thread only: an item built anywhere else silently produces no icon at
+    all — no error, just nothing — which is exactly what happened the first time.
+    NSAlert is the same.
+    """
+    try:
+        from Foundation import NSOperationQueue
+    except ImportError:
+        work()
+        return
+
+    NSOperationQueue.mainQueue().addOperationWithBlock_(work)
+
+
+# Status items live in the menu bar window layer. Counting what is on screen
+# there is the only way to know whether one of ours is actually being drawn.
+MENU_BAR_LAYER = 25
+
+# How long to give macOS to draw the item before deciding it never will.
+MENU_BAR_GRACE = 2.0
+
+
+def menu_bar_item_count():
+    """How many items are drawn in the menu bar right now, or None if unknown.
+
+    NSStatusItem reports isVisible() true and hands back an NSStatusBarWindow
+    even when macOS has quietly declined to draw it, so the object cannot be
+    asked. Measured: this bundle's items are never drawn, because the process
+    image is Apple's Python.app rather than anything inside Audio2Text.app —
+    LaunchServices registered one app and the item is attributed to another. The
+    same code run straight from a terminal, where the two agree, appears at once.
+    """
+    try:
+        from Quartz import (
+            CGWindowListCopyWindowInfo, kCGNullWindowID,
+            kCGWindowListExcludeDesktopElements, kCGWindowListOptionOnScreenOnly,
+        )
+    except ImportError:
+        return None
+
+    try:
+        windows = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID,
+        ) or []
+    except Exception:
+        return None
+
+    return len([w for w in windows if w.get("kCGWindowLayer") == MENU_BAR_LAYER])
+
+
+def menu_bar_is_drawn(before, after):
+    """Whether an item appeared, given the counts either side of creating one.
+
+    An unknown count means the check could not run, and a check that cannot run
+    must not be the thing that disables the menu bar.
+    """
+    if before is None or after is None:
+        return True
+
+    return after > before
+
+
+def _delay(seconds, work):
+    """Run work later on the main thread. Returns False if it could not schedule."""
+    try:
+        from Foundation import NSTimer
+    except ImportError:
+        return False
+
+    NSTimer.scheduledTimerWithTimeInterval_repeats_block_(seconds, False,
+                                                          lambda _timer: work())
+    return True
+
+
+def _set_activation_policy(accessory):
+    """Take the Dock icon away, or give it back.
+
+    Accessory has no Dock icon *and no menu bar*, which is right for an app
+    sitting in the menu bar with nothing on screen — but the menu bar is where
+    the Edit menu lives, and the Edit menu is what carries Cmd+C into the web
+    view. So the policy follows the window rather than being set once.
+    """
+    try:
+        from AppKit import (
+            NSApplication, NSApplicationActivationPolicyAccessory,
+            NSApplicationActivationPolicyRegular,
+        )
+    except ImportError:
+        return
+
+    NSApplication.sharedApplication().setActivationPolicy_(
+        NSApplicationActivationPolicyAccessory if accessory
+        else NSApplicationActivationPolicyRegular
+    )
+
+
+class _WindowHandle:
+    """What the menu bar is handed instead of the window itself.
+
+    menubar.install() only ever calls show() on it, so wrapping the window is
+    enough to keep the Dock icon in step with whether anything is on screen.
+    """
+
+    def __init__(self, window):
+        self._window = window
+
+    def show(self):
+        _set_activation_policy(accessory=False)
+        self._window.show()
+
+    def hide(self):
+        self._window.hide()
+        _set_activation_policy(accessory=True)
+
+
+def _show_close_notice():
+    """Say, once, that the app is still in the menu bar after the window closes.
+
+    Hiding the window silently is what made the close button read as broken. One
+    sentence, one time, is the difference between an app running in the
+    background and an app ignoring you.
+    """
+    try:
+        from AppKit import NSAlert, NSImage
+    except ImportError:
+        return
+
+    alert = NSAlert.alloc().init()
+    alert.setMessageText_("Audio2Text vẫn đang chạy")
+    alert.setInformativeText_(CLOSE_NOTICE)
+    alert.addButtonWithTitle_("Đã hiểu")
+
+    icon = os.path.join(HERE, "Audio2Text.icns")
+
+    if os.path.exists(icon):
+        image = NSImage.alloc().initWithContentsOfFile_(icon)
+
+        if image is not None:
+            alert.setIcon_(image)
+
+    alert.runModal()
+
+
+def _start_menu_bar(api_port, handle, showing_window):
     """Put the app in the menu bar once the GUI loop is running.
 
-    The menu bar is a convenience; transcription works without it. Any failure
-    here must therefore stay contained — an early version raised inside AppKit
-    and took the whole app down with it.
+    Without a menu bar there is no way to reach or quit an app whose window is
+    hidden, so a failure here has to end with something on screen. It must also
+    stay contained — an early version raised inside AppKit and took the whole app
+    down with it.
     """
     def quit_app():
         shutdown()
         os._exit(0)
 
+    def fall_back_to_the_window():
+        """The window is the only handle left, so put it on screen regardless.
+
+        A running app with no menu bar, no window and no Dock icon cannot be
+        reached or even quit, which is a worse outcome than a window nobody
+        asked for.
+        """
+        _menu_bar["installed"] = False
+
+        try:
+            handle.show()
+        except Exception:
+            traceback.print_exc()
+
+    def confirm_drawn(before, menubar_module):
+        """Check that the item macOS accepted is an item macOS is drawing."""
+        after = menu_bar_item_count()
+
+        if menu_bar_is_drawn(before, after):
+            print(f"menu bar: item drawn (items {before} -> {after})", flush=True)
+
+            if not showing_window:
+                _set_activation_policy(accessory=True)
+
+            return
+
+        print(f"menu bar: created but macOS is not drawing it (items {before} -> "
+              f"{after}); falling back to the window", flush=True)
+        menubar_module.remove(_menu_bar["controller"])
+        _menu_bar["controller"] = None
+        fall_back_to_the_window()
+
     def build():
+        print(f"menu bar: building, window {'shown' if showing_window else 'hidden'}",
+              flush=True)
+
+        before = menu_bar_item_count()
+        menubar_module = None
+
         try:
             sys.path.insert(0, HERE)
             import menubar
+
+            menubar_module = menubar
 
             # Hold the controller: it owns the status item, and letting it be
             # collected takes the icon with it.
             _menu_bar["controller"] = menubar.install(
                 menubar.Api(f"http://127.0.0.1:{api_port}"),
-                window, _bundle_path(), quit_app,
+                handle, _bundle_path(), quit_app,
             )
             _menu_bar["installed"] = _menu_bar["controller"] is not None
-        except Exception as exc:
-            print(f"menu bar unavailable: {exc}", file=sys.stderr)
+        except Exception:
+            # The traceback, not just the message: the one failure this has
+            # actually had was an AttributeError three frames down, and the
+            # message alone did not say where.
+            print("menu bar unavailable:", file=sys.stderr)
+            traceback.print_exc()
+
+        print(f"menu bar: installed={_menu_bar['installed']}", flush=True)
 
         if not _menu_bar["installed"]:
-            # Without a menu bar the Dock icon is the only handle on the app —
-            # for the status, the auto-record toggle and Quit. pywebview already
-            # asks for a Dock icon, so this is belt and braces.
-            try:
-                from AppKit import NSApplication, NSApplicationActivationPolicyRegular
-                NSApplication.sharedApplication().setActivationPolicy_(
-                    NSApplicationActivationPolicyRegular
-                )
-            except Exception:
-                pass
+            fall_back_to_the_window()
+            return
 
-    # webview.start() runs this callback on a worker thread, and NSStatusBar is
-    # main-thread only: building the item anywhere else silently produces no
-    # icon at all, which is exactly what happened the first time.
-    try:
-        from Foundation import NSOperationQueue
-        NSOperationQueue.mainQueue().addOperationWithBlock_(build)
-    except ImportError:
-        build()
+        # Drawing happens a moment later, so the count cannot be compared yet.
+        # Until it has been, the app keeps its Dock icon and its window: nothing
+        # is taken away on the strength of an item that may never appear.
+        if not _delay(MENU_BAR_GRACE, lambda: confirm_drawn(before, menubar_module)):
+            confirm_drawn(before, menubar_module)
+
+    _on_main_thread(build)
 
 
 def _bundle_path():

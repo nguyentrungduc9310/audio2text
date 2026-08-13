@@ -61,22 +61,138 @@ class TestToolPath:
         assert "/usr/local/bin" in launcher.EXTRA_PATH
 
 
-class TestWindowCloseBehaviour:
-    """Closing the window quits, and the children have to go too.
+class TestMenuBarIsActuallyDrawn:
+    """An item macOS accepted is not necessarily an item macOS draws.
 
-    It used to hide the window and leave capture running, which read as an app
-    ignoring its own close button. Now the close is left alone — so the only
-    thing worth asserting is that nothing cancels it, and that whatever ends the
-    process still stops the servers.
+    Measured on this bundle: install() succeeds, isVisible() answers true, an
+    NSStatusBarWindow exists — and nothing appears in the menu bar, because the
+    process image is Apple's Python.app while LaunchServices registered
+    Audio2Text.app. The same code from a terminal, where the two agree, shows up
+    at once. So the count of what is on screen is the only usable answer, and
+    hide-on-close depends on getting it right: hiding the window on the strength
+    of an icon that was never drawn strands the app with no way back.
     """
 
-    def test_nothing_intercepts_the_close(self, launcher):
-        # A `closing` handler returning True cancels the close. One did, and it
-        # also blocked Dock > Quit and Cmd+Q, because pywebview answers
-        # applicationShouldTerminate: by asking every window the same question.
-        source = inspect.getsource(launcher)
+    def test_an_item_that_appeared_counts_as_drawn(self, launcher):
+        assert launcher.menu_bar_is_drawn(12, 13) is True
 
-        assert "events.closing" not in source
+    def test_an_item_that_never_appeared_does_not(self, launcher):
+        assert launcher.menu_bar_is_drawn(12, 12) is False
+
+    def test_a_check_that_could_not_run_does_not_disable_the_menu_bar(self, launcher):
+        # Without Quartz there is no way to look. Refusing the menu bar then
+        # would break the case that works on the strength of a missing import.
+        assert launcher.menu_bar_is_drawn(None, None) is True
+        assert launcher.menu_bar_is_drawn(12, None) is True
+        assert launcher.menu_bar_is_drawn(None, 13) is True
+
+    def test_the_menu_bar_layer_is_the_one_status_items_use(self, launcher):
+        assert launcher.MENU_BAR_LAYER == 25
+
+    def test_counting_the_real_menu_bar_returns_something_sane(self, launcher):
+        count = launcher.menu_bar_item_count()
+
+        # None on a machine without Quartz; otherwise a clock and a few others.
+        assert count is None or count >= 0
+
+
+class TestOwnOutput:
+    """Whatever the launcher prints has to land somewhere it can be read.
+
+    A deleted method left a call behind in the menu bar's refresh, so install()
+    raised every time and the app printed "menu bar unavailable" to a stderr that
+    the bundle connects to nothing. Ten days passed with the status item simply
+    absent and no trace of why.
+    """
+
+    class _Tty:
+        def isatty(self):
+            return True
+
+    class _NotATty:
+        def isatty(self):
+            return False
+
+    class _Closed:
+        def isatty(self):
+            raise ValueError("I/O operation on closed file")
+
+    def test_a_terminal_is_left_alone(self, launcher):
+        assert launcher.should_capture_output(self._Tty()) is False
+
+    def test_a_launch_with_no_terminal_is_captured(self, launcher):
+        assert launcher.should_capture_output(self._NotATty()) is True
+
+    def test_a_stream_that_cannot_answer_is_captured(self, launcher):
+        assert launcher.should_capture_output(self._Closed()) is True
+
+    def test_the_log_sits_with_the_others(self, launcher):
+        assert launcher.LOG_DIR.endswith(os.path.join("Library", "Logs", "Audio2Text"))
+
+
+class TestBackgroundLaunch:
+    """A login launch gets no window; a launch by hand gets one.
+
+    Automatic capture is worthless if it only runs while somebody keeps a window
+    open, and a window opening by itself at every boot is worse than the problem
+    it solves. The two cases are told apart by the flag the login item passes.
+    """
+
+    def test_a_login_launch_opens_no_window(self, launcher):
+        assert launcher.should_show_window_at_start(["--background"]) is False
+
+    def test_a_launch_by_hand_opens_a_window(self, launcher):
+        # Nothing on screen after double-clicking an app reads as a failure to
+        # start, whatever the menu bar says.
+        assert launcher.should_show_window_at_start([]) is True
+
+    def test_other_arguments_do_not_suppress_the_window(self, launcher):
+        assert launcher.should_show_window_at_start(["-psn_0_12345"]) is True
+
+    def test_the_flag_survives_the_rosetta_re_exec(self, launcher):
+        # The re-exec used to rebuild the command without argv, which would have
+        # turned every login launch into an ordinary one.
+        command = launcher._native_arch_command("/py", "/l.py", ["--background"])
+
+        assert command == ["arch", "-arm64", "/py", "/l.py", "--background"]
+
+
+class TestWindowCloseBehaviour:
+    """Closing the window hides it, but only when the menu bar is there.
+
+    Hiding it without one would leave a running app with no window, no Dock icon
+    and no way to quit — and install() has already failed silently for ten days
+    once, so that branch is not hypothetical.
+    """
+
+    def test_the_close_is_intercepted_once_the_menu_bar_is_up(self, launcher, monkeypatch):
+        monkeypatch.setitem(launcher._menu_bar, "installed", True)
+
+        assert launcher.should_hide_on_close() is True
+
+    def test_without_a_menu_bar_the_close_is_left_alone(self, launcher, monkeypatch):
+        monkeypatch.setitem(launcher._menu_bar, "installed", False)
+
+        assert launcher.should_hide_on_close() is False
+
+    def test_the_notice_is_shown_once_and_then_never_again(self, launcher, monkeypatch, tmp_path):
+        # The window vanishing with nothing said about where it went is what got
+        # this reported as a bug twice. Saying it every time would be its own bug.
+        flag = tmp_path / ".audio2text" / "window-close-notice-seen"
+        monkeypatch.setattr(launcher, "close_notice_path", lambda: str(flag))
+
+        assert launcher.close_notice_needed() is True
+
+        launcher.remember_close_notice()
+
+        assert launcher.close_notice_needed() is False
+
+    def test_an_unwritable_state_directory_does_not_raise(self, launcher, monkeypatch):
+        monkeypatch.setattr(launcher, "close_notice_path", lambda: "/dev/null/nope/flag")
+
+        launcher.remember_close_notice()
+
+        assert launcher.close_notice_needed() is True
 
     def test_exiting_stops_the_servers(self, launcher):
         # The window close path just returns from main(), so the children are
